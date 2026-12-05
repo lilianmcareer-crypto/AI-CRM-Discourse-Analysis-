@@ -1,0 +1,10 @@
+# large or regenerable files
+data/raw/
+outputs/*.pkl
+outputs/*.npy
+*_cache/
+*_files/
+.quarto/
+_freeze/
+.venv/
+__pycache__/

@@ -1,0 +1,982 @@
+---
+title: "AI-CRM Discourse Corpus (AICDC): Data Collection and Import"
+subtitle: "ITEC 724 Advanced Text Analytics - Data Collection"
+author: "Lilian Mkandla"
+date: today
+format:
+  pdf:
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    geometry: margin=1in
+    fontsize: 10pt
+    colorlinks: true
+    include-in-header:
+      text: |
+        \usepackage{longtable,booktabs,array}
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+        \DefineVerbatimEnvironment{OutputCode}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+jupyter: python3
+execute:
+  warning: false
+---
+
+# Overview
+
+This document builds the **AI-CRM Discourse Corpus (AICDC)**, the dataset for the study *From Organizing Vision to User Reality: Comparing Vendor and Practitioner Discourse on AI-Enabled CRM*. The corpus combines two sub-corpora covering three platforms: Salesforce Agentforce, HubSpot Breeze, and Microsoft Dynamics 365 Copilot.
+
+| Sub-corpus | Content | Sources |
+|---|---|---|
+| Vendor | How the three vendors describe their AI features | Press releases, blogs, product pages, keynote transcripts, newsroom feeds, manually archived documents (e.g. earnings-call transcripts) |
+| Practitioner | How users discuss those features | Reddit (Arctic Shift archive), HubSpot Community, Salesforce Stack Exchange, Stack Overflow, Hacker News, manually archived community threads |
+
+Every source is converted into the same set of columns and stacked into one table. All raw downloads are stored unchanged in `data/raw/` so the collection can be reproduced and audited. The study window starts on 1 March 2023, the week Microsoft announced Dynamics 365 Copilot.
+
+# Setup
+
+## Packages
+
+```{python}
+#| eval: false
+# Packages used in this document (installed once in the itec724 environment):
+#   requests               - downloads web pages and API data
+#   trafilatura            - extracts the main article text and date from a web page
+#   youtube-transcript-api - downloads YouTube caption transcripts
+#   feedparser             - reads RSS news feeds
+#   pypdf, python-docx     - read PDF and Word files
+#   beautifulsoup4         - converts forum HTML into plain text
+#   jinja2                 - formats summary tables for the PDF report
+#   tabulate               - formats summary tables for this report
+%pip install requests trafilatura youtube-transcript-api feedparser pypdf python-docx beautifulsoup4 jinja2 tabulate
+```
+
+## Collection settings
+
+```{python}
+from pathlib import Path
+
+# TEST_MODE: True collects a small sample from every source to verify the pipeline;
+# False collects the full corpus.
+TEST_MODE = False
+
+# REFRESH: False re-uses files already saved in data/raw/; True downloads everything again.
+REFRESH = False
+
+# Study window: 1 March 2023 (Dynamics 365 Copilot announcement) to the collection date.
+START_DATE = "2023-03-01"
+END_DATE = None                      # None = up to the day the document is run
+
+# Number of items taken per source when TEST_MODE is True.
+TEST_LIMIT = 200
+
+# Identification string sent with every request, as websites ask of automated tools.
+CONTACT = "American University ITEC 724 academic research project"
+
+# Private value used to scramble usernames into anonymous codes (Section 5).
+ANON_SALT = "aicdc-2026"
+
+# All data is stored in a data/ folder next to this document.
+PROJECT_DIR = Path.cwd()
+print("Project folder:", PROJECT_DIR)
+print("Mode:", "TEST (small sample)" if TEST_MODE else "FULL collection")
+```
+
+## Libraries and folder structure
+
+```{python}
+import hashlib, html, io, json, re, time
+from datetime import datetime, timezone
+
+import pandas as pd
+import requests
+
+# Folder layout:
+#   data/raw/        untouched downloads, one JSON file per request batch
+#   data/config/     lists of vendor URLs and keynote videos to collect
+#   data/manual/     documents archived by hand, by corpus and platform
+#   data/processed/  the final combined corpus
+DATA = PROJECT_DIR / "data"
+RAW, CONFIG, MANUAL, PROCESSED = (DATA / d for d in ["raw", "config", "manual", "processed"])
+for corpus in ["vendor", "practitioner"]:
+    for platform in ["salesforce", "hubspot", "microsoft"]:
+        (MANUAL / corpus / platform).mkdir(parents=True, exist_ok=True)
+for folder in [RAW, CONFIG, PROCESSED]:
+    folder.mkdir(parents=True, exist_ok=True)
+
+# The study window expressed as Unix timestamps, the format most APIs expect.
+START_TS = int(datetime.fromisoformat(START_DATE).replace(tzinfo=timezone.utc).timestamp())
+END_TS = (int(datetime.fromisoformat(END_DATE).replace(tzinfo=timezone.utc).timestamp())
+          if END_DATE else int(datetime.now(timezone.utc).timestamp()))
+
+# One shared web session that re-uses connections and identifies the project.
+SESSION = requests.Session()
+SESSION.headers.update({"User-Agent": f"Mozilla/5.0 (compatible; {CONTACT})"})
+```
+
+## Helper functions
+
+The functions below are shared by every source: polite downloading, caching of raw data, text cleaning, date standardisation, anonymisation, and the common record format.
+
+```{python}
+def polite_get(url, params=None, as_json=True, pause=1.0, max_retries=5):
+    """Download a URL without overloading the website.
+    Waits `pause` seconds after each request, waits and retries when the site reports
+    too many requests (HTTP 429) or a temporary server error, and returns the parsed
+    JSON (or the raw response) or None if the download fails."""
+    for attempt in range(max_retries):
+        try:
+            r = SESSION.get(url, params=params, timeout=60)
+        except requests.RequestException as e:
+            wait = 5 * 2 ** attempt
+            print(f"   network problem ({type(e).__name__}); retrying in {wait}s")
+            time.sleep(wait)
+            continue
+        if r.status_code == 429:
+            wait = float(r.headers.get("X-RateLimit-Reset") or r.headers.get("Retry-After") or 30)
+            print(f"   rate limited; waiting {wait:.0f}s")
+            time.sleep(min(wait, 300) + 1)
+            continue
+        if r.status_code >= 500:
+            time.sleep(5 * 2 ** attempt)
+            continue
+        if r.status_code != 200:
+            print(f"   skipped (HTTP {r.status_code}): {url}")
+            return None
+        time.sleep(pause)
+        if not as_json:
+            return r
+        try:
+            return r.json()
+        except ValueError:
+            print(f"   response was not JSON: {url}")
+            return None
+    print(f"   gave up after {max_retries} attempts: {url}")
+    return None
+
+
+def cached(name, fetch_function):
+    """Run a download once and keep an exact copy in data/raw/<name>.json.
+    Later runs reload the saved copy instead of downloading again. Failed downloads
+    are not saved, so they are retried on the next run."""
+    path = RAW / f"{name}.json"
+    if path.exists() and not REFRESH:
+        return json.loads(path.read_text(encoding="utf-8"))
+    data = fetch_function()
+    if data is None:
+        return None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return data
+
+
+def html_to_text(raw_html):
+    """Convert HTML (e.g. a forum post) into plain text."""
+    from bs4 import BeautifulSoup
+    if not raw_html:
+        return ""
+    return BeautifulSoup(raw_html, "html.parser").get_text(" ", strip=True)
+
+
+def clean_text(text):
+    """Light cleaning applied to every document (full pre-processing comes later):
+    decodes HTML entities, drops Reddit placeholders for deleted content, replaces
+    usernames and e-mail addresses with [USER] and [EMAIL], and collapses whitespace."""
+    if not isinstance(text, str):
+        return ""
+    text = html.unescape(text)
+    if text.strip().lower() in {"[deleted]", "[removed]"}:
+        return ""
+    text = re.sub(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b", "[EMAIL]", text)
+    text = re.sub(r"(?<!\w)/?u/[A-Za-z0-9_-]+", "[USER]", text)
+    text = re.sub(r"(?<![\w@])@[A-Za-z0-9_]{2,}", "[USER]", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def to_iso_date(value):
+    """Standardise the date formats used by the different sources to YYYY-MM-DD."""
+    if value is None or value == "":
+        return None
+    try:
+        if isinstance(value, (int, float)) or str(value).isdigit():
+            return datetime.fromtimestamp(int(float(value)), tz=timezone.utc).strftime("%Y-%m-%d")
+        return pd.to_datetime(value, utc=True).strftime("%Y-%m-%d")
+    except Exception:
+        return None
+
+
+def slug(text):
+    """Turn a search phrase into a safe file name, e.g. 'prompt builder' -> 'prompt_builder'."""
+    return re.sub(r"\W+", "_", text).strip("_")
+
+
+def hash_author(name):
+    """Replace a username with a one-way 12-character code. The same contributor always
+    receives the same code, so unique contributors can be counted without being identified."""
+    if not name or str(name).lower() in {"[deleted]", "automoderator", "none"}:
+        return None
+    return hashlib.sha256((ANON_SALT + str(name).lower()).encode()).hexdigest()[:12]
+
+
+def make_record(corpus, platform, source, source_type, doc_id, date, title, text,
+                url=None, thread_id=None, parent_id=None, score=None, author=None):
+    """Convert one document from any source into the common AICDC record structure."""
+    return {
+        "doc_id": f"{source}_{doc_id}",          # unique ID: source + original ID
+        "corpus": corpus,                        # vendor | practitioner
+        "platform": platform,                    # salesforce | hubspot | microsoft | multi
+        "source": source,                        # e.g. reddit, hubspot_community, youtube
+        "source_type": source_type,              # e.g. post, comment, press_release, keynote
+        "date": to_iso_date(date),               # YYYY-MM-DD
+        "title": clean_text(title or ""),
+        "text": clean_text(text or ""),
+        "url": url,
+        "thread_id": str(thread_id) if thread_id is not None else None,   # links replies to their thread
+        "parent_id": str(parent_id) if parent_id is not None else None,   # the item a reply answers
+        "score": float(score) if isinstance(score, (int, float)) else None,  # upvotes or likes
+        "author_hash": hash_author(author),      # anonymous contributor code
+    }
+
+
+def show(df, index=False, wide=None):
+    """Print a data frame as a formatted table in the PDF report. Columns named in `wide`
+    wrap within the given width (e.g. {"text": "3.4in"}); special characters are escaped."""
+    wide = wide or {}
+    fmt = ("l" if index else "") + "".join(f"p{{{wide[c]}}}" if c in wide else "l" for c in df.columns)
+    try:
+        latex = df.to_latex(index=index, escape=True, longtable=True, column_format=fmt, na_rep="-",
+                             float_format=lambda x: f"{x:,.0f}" if float(x).is_integer() else f"{x:,.1f}")
+        print("\\begingroup\\footnotesize")
+        print(latex)
+        print("\\endgroup")
+    except ImportError:                       # fallback if the jinja2 package is unavailable
+        print(df.to_markdown(index=index))
+```
+
+## AI-feature keyword dictionary
+
+Community forums discuss many topics besides AI. The dictionary below determines (a) whether a document concerns AI features and (b) which platform it concerns. Product names identify a platform directly. General AI vocabulary counts only inside a platform's own forum (for example, "AI agent" in r/hubspot is treated as a HubSpot AI discussion). Because "Copilot" alone can refer to non-CRM products such as GitHub Copilot, it is attributed to Microsoft Dynamics only when a Dynamics product or CRM context is also present.
+
+```{python}
+# Product-specific AI terms for each platform.
+PLATFORM_AI_TERMS = {
+    "salesforce": [
+        "agentforce", "einstein copilot", "einstein gpt", "einstein ai", "einstein 1",
+        "einstein trust layer", "prompt builder", "agent builder", "atlas reasoning",
+        "einstein generative", "sales coach agent", "sdr agent", "service agent",
+    ],
+    "hubspot": [
+        "breeze", "chatspot", "hubspot ai", "content assistant", "customer agent",
+        "prospecting agent", "content agent", "knowledge base agent", "social agent",
+    ],
+    "microsoft": [
+        "dynamics 365 copilot", "copilot for sales", "sales copilot", "copilot for service",
+        "copilot in dynamics", "copilot studio", "copilot for finance", "microsoft copilot",
+        "copilot",
+    ],
+}
+
+# General AI vocabulary, used only within platform-specific forums.
+GENERIC_AI_TERMS = [
+    r"\bai\b", r"\bai agents?\b", r"\bagentic\b", r"\bgen ?ai\b", r"generative ai",
+    r"\bllms?\b", r"\bgpt\b", r"chatgpt", r"hallucinat", r"artificial intelligence",
+    r"\bcopilots?\b", r"\bautonomous agents?\b",
+]
+
+def _compile(terms):
+    """Combine a term list into one case-insensitive, whole-word search pattern."""
+    return re.compile("|".join(t if t.startswith(r"\b") or "\\" in t else rf"\b{re.escape(t)}\b"
+                               for t in terms), re.IGNORECASE)
+
+PLATFORM_PATTERNS = {p: _compile(t) for p, t in PLATFORM_AI_TERMS.items()}
+GENERIC_PATTERN = _compile(GENERIC_AI_TERMS)
+MICROSOFT_CONTEXT = re.compile(r"\b(dynamics|d365|crm|power platform|dataverse)\b", re.IGNORECASE)
+
+
+def platforms_mentioned(text):
+    """Return the set of platforms whose AI products are named in the text."""
+    text = text or ""
+    found = {p for p, pattern in PLATFORM_PATTERNS.items() if pattern.search(text)}
+    if "microsoft" in found:
+        specific = re.search(r"dynamics 365 copilot|copilot (for|in) (sales|service|dynamics|finance)"
+                             r"|sales copilot|copilot studio", text, re.IGNORECASE)
+        if not specific and not MICROSOFT_CONTEXT.search(text):
+            found.discard("microsoft")
+    return found
+
+
+def is_ai_relevant(text, home_platform=None):
+    """True if the text concerns AI features. Outside a platform's own forum a product
+    name is required; inside it, general AI vocabulary is sufficient."""
+    if platforms_mentioned(text):
+        return True
+    return bool(home_platform) and bool(GENERIC_PATTERN.search(text or ""))
+
+
+def assign_platform(text, home_platform=None):
+    """Assign a document to a platform. Named products take priority (a Breeze post in
+    r/salesforce is assigned to HubSpot); several platforms named gives 'multi'; with no
+    product named, the forum's own platform is used."""
+    found = platforms_mentioned(text)
+    if home_platform and home_platform in found and len(found) == 1:
+        return home_platform
+    if len(found) == 1:
+        return found.pop()
+    if len(found) > 1:
+        return "multi"
+    return home_platform
+
+
+# Validation of the rules on example sentences.
+checks = pd.DataFrame([
+    ["Has anyone priced Agentforce yet?", None, is_ai_relevant("Has anyone priced Agentforce yet?"),
+     assign_platform("Has anyone priced Agentforce yet?")],
+    ["Breeze keeps hallucinating", "hubspot", is_ai_relevant("Breeze keeps hallucinating", "hubspot"),
+     assign_platform("Breeze keeps hallucinating", "hubspot")],
+    ["GitHub Copilot wrote my Python", None, is_ai_relevant("GitHub Copilot wrote my Python"),
+     assign_platform("GitHub Copilot wrote my Python")],
+    ["Agentforce vs Breeze for service teams", None, is_ai_relevant("Agentforce vs Breeze for service teams"),
+     assign_platform("Agentforce vs Breeze for service teams")],
+    ["Is Breeze any good?", "salesforce", is_ai_relevant("Is Breeze any good?", "salesforce"),
+     assign_platform("Is Breeze any good?", "salesforce")],
+], columns=["example text", "forum platform", "AI-relevant", "assigned platform"])
+```
+
+```{python}
+#| output: asis
+show(checks, wide={"example text": "2.4in"})
+```
+
+```{python}
+# Records from each source are appended to these two lists and combined in Section 5.
+vendor_records = []
+practitioner_records = []
+```
+
+# Vendor corpus
+
+## Source lists
+
+The vendor web pages and keynote videos to collect are kept in two editable files in `data/config/`, so the source list can grow without changing the code. The starter lists contain the verified launch announcements and keynotes for each platform. Files that already exist are not overwritten.
+
+```{python}
+# Vendor web pages: platform, document type, URL, publication date, description.
+vendor_seed = pd.DataFrame([
+    ["salesforce", "press_release",
+     "https://www.salesforce.com/news/press-releases/2024/09/12/agentforce-announcement/",
+     "2024-09-12", "Agentforce unveiled at Dreamforce"],
+    ["salesforce", "press_release",
+     "https://www.salesforce.com/news/press-releases/2024/10/29/agentforce-general-availability-announcement/",
+     "2024-10-29", "Agentforce general availability"],
+    ["salesforce", "product_page", "https://www.salesforce.com/agentforce/", "", "Agentforce product page"],
+    ["hubspot", "press_release",
+     "https://ir.hubspot.com/news-releases/news-release-details/hubspot-launches-new-ai-breeze-plus-hundreds-product-updates",
+     "2024-09-18", "Breeze launch at INBOUND 2024"],
+    ["hubspot", "product_page", "https://www.hubspot.com/products/artificial-intelligence", "", "Breeze product page"],
+    ["microsoft", "blog",
+     "https://blogs.microsoft.com/blog/2023/03/06/introducing-microsoft-dynamics-365-copilot/",
+     "2023-03-06", "Dynamics 365 Copilot announcement"],
+    ["microsoft", "blog",
+     "https://www.microsoft.com/en-us/dynamics-365/blog/business-leader/2023/11/15/introducing-new-copilot-experiences-to-boost-productivity-and-elevate-customer-experiences-across-the-organization/",
+     "2023-11-15", "New Copilot experiences in Dynamics 365"],
+], columns=["platform", "source_type", "url", "date", "note"])
+
+# Keynote videos on YouTube: platform, video ID, date delivered, title.
+keynote_seed = pd.DataFrame([
+    ["salesforce", "_Cs-xTQeGfo", "2024-09-17", "Dreamforce 2024 Main Keynote: Welcome to Agentforce"],
+    ["salesforce", "5cHGtC_hjwE", "", "Dreamforce 2024 Agentforce Keynote"],
+    ["salesforce", "O1hU16FvAnc", "", "Dreamforce 2024 Sales Cloud Keynote"],
+    ["salesforce", "80reYTg9xXI", "", "Dreamforce 2024 Developer Keynote"],
+    ["salesforce", "wYFt9NCYaVI", "", "Dreamforce 2026 Main Keynote"],
+    ["hubspot", "zbjqjm7Whn8", "2024-09-18", "INBOUND 2024: Easy, Fast, Unified Growth (Yamini Rangan)"],
+    ["microsoft", "3YiB2OvK6sY", "2024-11-19", "Microsoft Ignite 2024: Satya Nadella keynote"],
+], columns=["platform", "video_id", "date", "title"])
+
+# Create the files on the first run only, then always read them back from disk.
+for df, name in [(vendor_seed, "vendor_sources.csv"), (keynote_seed, "keynotes.csv")]:
+    if not (CONFIG / name).exists():
+        df.to_csv(CONFIG / name, index=False)
+
+vendor_sources = pd.read_csv(CONFIG / "vendor_sources.csv", dtype=str).fillna("")
+keynotes = pd.read_csv(CONFIG / "keynotes.csv", dtype=str).fillna("")
+print(f"{len(vendor_sources)} vendor URLs and {len(keynotes)} keynote videos listed.")
+```
+
+## Press releases, blogs, product pages, and PDFs
+
+Each listed URL is downloaded and its main text extracted. For web pages, `trafilatura` keeps the article body and removes menus, footers, and advertising; for PDF documents such as earnings-call transcripts, the text is read page by page. A date entered in the source list takes priority over the date detected on the page.
+
+```{python}
+import trafilatura
+
+def extract_page(url):
+    """Download one vendor URL and return its title, date, and main text."""
+    resp = polite_get(url, as_json=False)
+    if resp is None:
+        return None
+    if url.lower().endswith(".pdf") or "pdf" in resp.headers.get("Content-Type", ""):
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(resp.content))
+        return {"title": url.rsplit("/", 1)[-1], "date": None,
+                "text": " ".join(page.extract_text() or "" for page in reader.pages)}
+    result = trafilatura.extract(resp.text, output_format="json", with_metadata=True, url=url)
+    if not result:
+        return None
+    meta = json.loads(result)
+    return {"title": meta.get("title"), "date": meta.get("date"), "text": meta.get("text")}
+
+rows = vendor_sources.head(5) if TEST_MODE else vendor_sources
+for _, row in rows.iterrows():
+    page_id = hashlib.md5(row.url.encode()).hexdigest()
+    page = cached(f"vendor_pages/{page_id}", lambda url=row.url: extract_page(url))
+    if not page or not page.get("text"):
+        print("   no text extracted:", row.url)
+        continue
+    vendor_records.append(make_record(
+        corpus="vendor", platform=row.platform, source="vendor_web", source_type=row.source_type,
+        doc_id=page_id[:10], date=row.date or page.get("date"),
+        title=page.get("title"), text=page.get("text"), url=row.url))
+
+print("Vendor web documents:", len(vendor_records))
+```
+
+## Keynote transcripts
+
+Keynote speeches are collected from the English caption tracks of the official YouTube recordings. Automatic captions often split product names, so the most common errors ("agent force", "co-pilot") are corrected.
+
+```{python}
+from youtube_transcript_api import YouTubeTranscriptApi
+
+def fetch_transcript(video_id):
+    """Download the English captions of one video as a list of timed text pieces."""
+    try:
+        if hasattr(YouTubeTranscriptApi, "fetch"):                  # library version 1.x
+            return YouTubeTranscriptApi().fetch(video_id, languages=["en", "en-US"]).to_raw_data()
+        return YouTubeTranscriptApi.get_transcript(video_id, languages=["en", "en-US"])  # older versions
+    except Exception as e:
+        print(f"   no transcript for {video_id}: {type(e).__name__}")
+        return None
+
+rows = keynotes.head(2) if TEST_MODE else keynotes
+for _, row in rows.iterrows():
+    pieces = cached(f"youtube/{row.video_id}", lambda vid=row.video_id: fetch_transcript(vid))
+    if not pieces:
+        continue
+    text = " ".join(p["text"] for p in pieces)
+    text = re.sub(r"\bagent force\b", "Agentforce", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bco-?pilot\b", "Copilot", text, flags=re.IGNORECASE)
+    vendor_records.append(make_record(
+        corpus="vendor", platform=row.platform, source="youtube", source_type="keynote",
+        doc_id=row.video_id, date=row.date or None, title=row.title, text=text,
+        url=f"https://www.youtube.com/watch?v={row.video_id}"))
+
+print("Vendor documents (web + keynotes):", len(vendor_records))
+```
+
+## Newsroom feeds
+
+Vendor newsroom and blog feeds are scanned to discover AI-related announcements beyond the source list. Feeds on WordPress sites can be paged backwards (`?paged=2, 3, ...`), which allows the collection to reach back to the start of the study window. Entries are kept when their title or summary concerns AI features, and the full article is then downloaded as in the previous section.
+
+```{python}
+import feedparser
+
+VENDOR_FEEDS = [
+    ("salesforce", "https://www.salesforce.com/news/feed/"),
+    ("microsoft", "https://www.microsoft.com/en-us/dynamics-365/blog/feed/"),
+    ("hubspot", "https://product.hubspot.com/blog/rss.xml"),
+]
+MAX_FEED_PAGES = 2 if TEST_MODE else 40
+
+def read_feed(feed_url):
+    """Collect the title, link, date, and summary of every feed entry back to START_DATE."""
+    entries, seen = [], set()
+    for page in range(1, MAX_FEED_PAGES + 1):
+        url = feed_url if page == 1 else f"{feed_url}?paged={page}"
+        resp = polite_get(url, as_json=False)
+        if resp is None:
+            break
+        feed = feedparser.parse(resp.content)
+        new = [e for e in feed.entries if e.get("link") not in seen]
+        if not new:
+            break                                        # no further pages
+        for e in new:
+            seen.add(e.get("link"))
+            entries.append({"title": e.get("title"), "link": e.get("link"),
+                            "date": e.get("published") or e.get("updated"),
+                            "summary": html_to_text(e.get("summary", ""))})
+        oldest = to_iso_date(new[-1].get("published") or new[-1].get("updated"))
+        if oldest and oldest < START_DATE:
+            break                                        # reached the start of the window
+    return entries
+
+already = {r["url"] for r in vendor_records}
+for platform, feed_url in VENDOR_FEEDS:
+    entries = cached(f"feeds/{platform}", lambda u=feed_url: read_feed(u)) or []
+    hits = [e for e in entries
+            if (to_iso_date(e["date"]) or "9999") >= START_DATE
+            and is_ai_relevant(f'{e["title"]} {e["summary"]}', home_platform=platform)
+            and e["link"] not in already]
+    if TEST_MODE:
+        hits = hits[:3]
+    print(f"{platform}: {len(entries)} feed entries, {len(hits)} AI-related")
+    for e in hits:
+        page_id = hashlib.md5(e["link"].encode()).hexdigest()
+        page = cached(f"vendor_pages/{page_id}", lambda url=e["link"]: extract_page(url))
+        if page and page.get("text"):
+            vendor_records.append(make_record(
+                corpus="vendor", platform=platform, source="vendor_feed",
+                source_type="press_release_or_blog", doc_id=page_id[:10],
+                date=e["date"] or page.get("date"), title=e["title"], text=page["text"], url=e["link"]))
+
+print("Vendor documents (web + keynotes + feeds):", len(vendor_records))
+```
+
+## Manually archived vendor documents
+
+Some vendor documents cannot be downloaded automatically, notably earnings-call transcripts on investor-relations sites. These are archived by hand in `data/manual/vendor/<platform>/`, with the publication date at the start of each file name (e.g. `2025-02-26_salesforce_Q4FY25_earnings_call.pdf`), and imported here. Text, HTML, PDF, and Word files are supported.
+
+```{python}
+def read_local_file(path):
+    """Extract the text from a saved .txt, .md, .html, .pdf, or .docx file."""
+    suffix = path.suffix.lower()
+    if suffix in {".txt", ".md"}:
+        return path.read_text(encoding="utf-8", errors="ignore")
+    if suffix in {".html", ".htm"}:
+        raw = path.read_text(encoding="utf-8", errors="ignore")
+        return trafilatura.extract(raw) or html_to_text(raw)
+    if suffix == ".pdf":
+        from pypdf import PdfReader
+        return " ".join(p.extract_text() or "" for p in PdfReader(str(path)).pages)
+    if suffix == ".docx":
+        import docx
+        return "\n".join(p.text for p in docx.Document(str(path)).paragraphs)
+    return None
+
+def import_manual_folder(corpus, records):
+    """Add every file in data/manual/<corpus>/<platform>/ to the corpus. The platform comes
+    from the folder name and the date from the file-name prefix."""
+    count = 0
+    for platform_dir in sorted((MANUAL / corpus).iterdir()):
+        for path in sorted(platform_dir.glob("*")):
+            text = read_local_file(path)
+            if not text:
+                continue
+            date_match = re.match(r"(\d{4}-\d{2}-\d{2})", path.name)
+            kind = "transcript" if any(w in path.name.lower() for w in ["call", "keynote"]) else "document"
+            records.append(make_record(
+                corpus=corpus, platform=platform_dir.name, source="manual", source_type=f"manual_{kind}",
+                doc_id=hashlib.md5(str(path.relative_to(MANUAL)).encode()).hexdigest()[:10],
+                date=date_match.group(1) if date_match else None,
+                title=path.stem, text=text))
+            count += 1
+    print(f"Manually archived {corpus} files imported: {count}")
+
+import_manual_folder("vendor", vendor_records)
+print("Total vendor documents:", len(vendor_records))
+```
+
+# Practitioner corpus
+
+## Reddit
+
+Reddit data is retrieved from **Arctic Shift** (<https://arctic-shift.photon-reddit.com>), a public research archive of Reddit, because Reddit's own API is restricted. For each CRM subreddit the collection (1) downloads every post in the study window, (2) keeps posts that concern AI features, and (3) downloads the comments under those posts together with any other comments in the subreddit that name the platform's AI products.
+
+```{python}
+ARCTIC = "https://arctic-shift.photon-reddit.com/api"
+
+# Subreddits and the platform each one is about.
+SUBREDDITS = {
+    "salesforce": "salesforce",
+    "SalesforceDeveloper": "salesforce",
+    "salesforceadmin": "salesforce",
+    "hubspot": "hubspot",
+    "Dynamics365": "microsoft",
+    "MicrosoftDynamics": "microsoft",
+}
+
+def arctic_search(kind, params, max_items=None):
+    """Page through Arctic Shift results (kind = 'posts' or 'comments'). Each request returns
+    up to 100 items, oldest first; the next request starts after the last item received."""
+    items, after = [], params.get("after", START_TS)
+    while True:
+        batch_params = {**params, "after": after, "before": END_TS, "limit": 100, "sort": "asc"}
+        data = polite_get(f"{ARCTIC}/{kind}/search", batch_params, pause=0.7)
+        batch = (data or {}).get("data") if isinstance(data, dict) else data
+        if not batch:
+            break
+        items.extend(batch)
+        last = int(float(batch[-1]["created_utc"]))
+        if len(batch) < 100 or (max_items and len(items) >= max_items):
+            break
+        after = last if last > after else after + 1
+    return items[:max_items] if max_items else items
+
+POST_FIELDS = "id,created_utc,subreddit,title,selftext,score,num_comments,author,url"
+COMMENT_FIELDS = "id,created_utc,subreddit,body,score,author,link_id,parent_id"
+limit = TEST_LIMIT if TEST_MODE else None
+tag = "_test" if TEST_MODE else ""
+reddit_log = []
+
+for sub, home in SUBREDDITS.items():
+    # Step 1: all posts in the study window.
+    posts = cached(f"reddit/{sub}_posts{tag}",
+                   lambda s=sub: arctic_search("posts", {"subreddit": s, "fields": POST_FIELDS}, limit)) or []
+
+    # Step 2: posts that concern AI features.
+    ai_posts = [p for p in posts
+                if is_ai_relevant(f"{p.get('title', '')} {p.get('selftext', '')}", home_platform=home)]
+    for p in ai_posts:
+        practitioner_records.append(make_record(
+            corpus="practitioner", platform=assign_platform(f"{p.get('title', '')} {p.get('selftext', '')}", home),
+            source="reddit", source_type="post", doc_id=p["id"], date=p["created_utc"],
+            title=p.get("title"), text=p.get("selftext"),
+            url=f"https://www.reddit.com/r/{sub}/comments/{p['id']}/",
+            thread_id=p["id"], score=p.get("score"), author=p.get("author")))
+
+    # Step 3a: comments under the AI-related posts.
+    post_ids = [p["id"] for p in ai_posts if p.get("num_comments", 1)]
+    if TEST_MODE:
+        post_ids = post_ids[:10]
+    comments = []
+    for pid in post_ids:
+        comments += cached(f"reddit/comments/{pid}",
+                           lambda i=pid: arctic_search("comments", {"link_id": i, "fields": COMMENT_FIELDS})) or []
+
+    # Step 3b: comments elsewhere in the subreddit that name the platform's main AI products.
+    for term in PLATFORM_AI_TERMS[home][:4]:
+        comments += cached(f"reddit/{sub}_comments_{slug(term)}{tag}",
+                           lambda s=sub, t=term: arctic_search(
+                               "comments", {"subreddit": s, "body": t, "fields": COMMENT_FIELDS}, limit)) or []
+
+    seen = set()
+    for c in comments:
+        if c["id"] in seen or not clean_text(c.get("body")):
+            continue
+        seen.add(c["id"])
+        post_id = str(c.get("link_id", "")).replace("t3_", "")
+        practitioner_records.append(make_record(
+            corpus="practitioner", platform=assign_platform(c.get("body"), home),
+            source="reddit", source_type="comment", doc_id=c["id"], date=c["created_utc"],
+            title=None, text=c.get("body"),
+            url=f"https://www.reddit.com/r/{sub}/comments/{post_id}/_/{c['id']}/",
+            thread_id=post_id, parent_id=c.get("parent_id"), score=c.get("score"), author=c.get("author")))
+
+    reddit_log.append([f"r/{sub}", home, len(posts), len(ai_posts), len(seen)])
+
+reddit_log = pd.DataFrame(reddit_log, columns=["subreddit", "platform", "posts scanned", "AI posts", "comments"])
+```
+
+```{python}
+#| output: asis
+show(reddit_log)
+```
+
+## HubSpot Community
+
+The HubSpot Community runs on Discourse, forum software that serves each page as public JSON data. All threads on the *Breeze & Other AI-Powered Features* board within the study window are collected, including every reply.
+
+```{python}
+HUBSPOT = "https://community.hubspot.com"
+BREEZE_BOARD = "/c/crm-sales-hub/breeze-other-ai-powered-features/85"
+MAX_BOARD_PAGES = 2 if TEST_MODE else 200
+
+def hubspot_topics():
+    """List the board's threads from newest to oldest until START_DATE is passed.
+    The pinned 'About this board' thread is skipped."""
+    topics = []
+    for page in range(MAX_BOARD_PAGES):
+        data = polite_get(f"{HUBSPOT}{BREEZE_BOARD}.json",
+                          {"page": page, "order": "created", "ascending": "false"})
+        batch = [t for t in (data or {}).get("topic_list", {}).get("topics", []) if not t.get("pinned")]
+        if not batch:
+            break
+        topics += batch
+        if min(to_iso_date(t["created_at"]) for t in batch) < START_DATE:
+            break
+    return [t for t in topics if to_iso_date(t["created_at"]) >= START_DATE]
+
+def hubspot_thread(topic_id):
+    """Download every post in one thread. Discourse returns the first 20 posts;
+    the remainder are requested by ID in groups of 20."""
+    data = polite_get(f"{HUBSPOT}/t/{topic_id}.json")
+    if not data:
+        return None
+    posts = data["post_stream"]["posts"]
+    have = {p["id"] for p in posts}
+    missing = [i for i in data["post_stream"].get("stream", []) if i not in have]
+    for k in range(0, len(missing), 20):
+        extra = polite_get(f"{HUBSPOT}/t/{topic_id}/posts.json", {"post_ids[]": missing[k:k + 20]})
+        posts += (extra or {}).get("post_stream", {}).get("posts", [])
+    return [{"id": p["id"], "post_number": p["post_number"], "created_at": p["created_at"],
+             "cooked": p.get("cooked"), "username": p.get("username"),
+             "reply_to": p.get("reply_to_post_number"), "likes": p.get("like_count"),
+             "title": data.get("title")} for p in posts]
+
+topics = cached(f"hubspot_community/topics{tag}", hubspot_topics) or []
+if TEST_MODE:
+    topics = topics[:10]
+n_posts = 0
+for t in topics:
+    for p in cached(f"hubspot_community/thread_{t['id']}", lambda i=t["id"]: hubspot_thread(i)) or []:
+        is_question = p["post_number"] == 1                  # post 1 opens the thread
+        practitioner_records.append(make_record(
+            corpus="practitioner", platform="hubspot", source="hubspot_community",
+            source_type="post" if is_question else "comment",
+            doc_id=p["id"], date=p["created_at"], title=p["title"] if is_question else None,
+            text=html_to_text(p["cooked"]), url=f"{HUBSPOT}/t/{t['id']}/{p['post_number']}",
+            thread_id=t["id"], parent_id=p["reply_to"], score=p["likes"], author=p["username"]))
+        n_posts += 1
+
+print(f"HubSpot Community: {len(topics)} threads, {n_posts} posts and replies")
+```
+
+## Salesforce Stack Exchange and Stack Overflow
+
+Technical questions and answers are collected through the public Stack Exchange API. Salesforce has a dedicated Q&A site; Dynamics 365 and HubSpot questions appear on Stack Overflow, where results are kept only if they name the platform's AI product.
+
+```{python}
+SE_API = "https://api.stackexchange.com/2.3"
+
+# (site, platform, search phrases)
+SE_SEARCHES = [
+    ("salesforce", "salesforce", ["agentforce", "einstein copilot", "prompt builder", "einstein gpt"]),
+    ("stackoverflow", "microsoft", ["dynamics 365 copilot", "copilot studio dynamics", "copilot dynamics crm"]),
+    ("stackoverflow", "hubspot", ["hubspot breeze", "hubspot ai"]),
+]
+
+def se_search(site, query):
+    """All questions matching the query within the study window, with question text."""
+    out, page = [], 1
+    while True:
+        data = polite_get(f"{SE_API}/search/advanced",
+                          {"site": site, "q": query, "fromdate": START_TS, "todate": END_TS,
+                           "order": "asc", "sort": "creation", "pagesize": 100, "page": page,
+                           "filter": "withbody"})
+        if not data:
+            break
+        out += data.get("items", [])
+        if data.get("backoff"):                       # the API requested a pause
+            time.sleep(int(data["backoff"]) + 1)
+        if not data.get("has_more") or TEST_MODE:
+            break
+        page += 1
+    return out
+
+def se_answers(site, question_ids):
+    """All answers to the given questions (up to 100 question IDs per request)."""
+    out = []
+    for k in range(0, len(question_ids), 100):
+        ids = ";".join(str(i) for i in question_ids[k:k + 100])
+        data = polite_get(f"{SE_API}/questions/{ids}/answers",
+                          {"site": site, "pagesize": 100, "filter": "withbody"})
+        out += (data or {}).get("items", [])
+    return out
+
+se_log = []
+for site, home, queries in SE_SEARCHES:
+    questions = {}
+    for q in queries:
+        for item in cached(f"stackexchange/{site}_{slug(q)}", lambda s=site, qq=q: se_search(s, qq)) or []:
+            questions[item["question_id"]] = item
+    if site == "stackoverflow":
+        questions = {k: v for k, v in questions.items()
+                     if home in platforms_mentioned(f"{v['title']} {html_to_text(v.get('body'))}")}
+    answers = cached(f"stackexchange/{site}_{home}_answers",
+                     lambda s=site, ids=list(questions): se_answers(s, ids)) or []
+    base = "https://stackoverflow.com" if site == "stackoverflow" else f"https://{site}.stackexchange.com"
+    for q in questions.values():
+        practitioner_records.append(make_record(
+            corpus="practitioner", platform=home, source=f"stackexchange_{site}", source_type="post",
+            doc_id=q["question_id"], date=q["creation_date"], title=q["title"],
+            text=html_to_text(q.get("body")), url=q.get("link"), thread_id=q["question_id"],
+            score=q.get("score"), author=q.get("owner", {}).get("display_name")))
+    for a in answers:
+        practitioner_records.append(make_record(
+            corpus="practitioner", platform=home, source=f"stackexchange_{site}", source_type="comment",
+            doc_id=a["answer_id"], date=a["creation_date"], title=None, text=html_to_text(a.get("body")),
+            url=f"{base}/a/{a['answer_id']}", thread_id=a["question_id"], parent_id=a["question_id"],
+            score=a.get("score"), author=a.get("owner", {}).get("display_name")))
+    se_log.append([site, home, len(questions), len(answers)])
+
+se_log = pd.DataFrame(se_log, columns=["site", "platform", "questions", "answers"])
+```
+
+```{python}
+#| output: asis
+show(se_log)
+```
+
+## Hacker News
+
+Hacker News is searched through the public Algolia API. Because discussions here often compare platforms, each item's platform is assigned from the products it names (`multi` when more than one), and items that name no AI product are excluded.
+
+```{python}
+HN_API = "https://hn.algolia.com/api/v1/search_by_date"
+HN_QUERIES = ["Agentforce", "Salesforce Einstein", "HubSpot Breeze", "Dynamics 365 Copilot", "Copilot for Sales"]
+
+def hn_search(query):
+    """Stories and comments matching the query within the study window."""
+    out, page = [], 0
+    while True:
+        data = polite_get(HN_API, {"query": query, "tags": "(story,comment)", "hitsPerPage": 100,
+                                   "page": page,
+                                   "numericFilters": f"created_at_i>{START_TS},created_at_i<{END_TS}"})
+        hits = (data or {}).get("hits", [])
+        out += hits
+        if not hits or page + 1 >= data.get("nbPages", 0) or TEST_MODE:
+            break
+        page += 1
+    return out
+
+hn_hits = {}
+for q in HN_QUERIES:
+    for h in cached(f"hackernews/{slug(q)}", lambda qq=q: hn_search(qq)) or []:
+        hn_hits[h["objectID"]] = h
+
+n_hn = 0
+for h in hn_hits.values():
+    text = html_to_text(h.get("comment_text") or h.get("story_text") or "")
+    platform = assign_platform(f"{h.get('title') or ''} {text}")
+    if not platform:
+        continue
+    practitioner_records.append(make_record(
+        corpus="practitioner", platform=platform, source="hackernews",
+        source_type="comment" if h.get("comment_text") else "post",
+        doc_id=h["objectID"], date=h.get("created_at_i"), title=h.get("title"), text=text or h.get("title"),
+        url=f"https://news.ycombinator.com/item?id={h['objectID']}",
+        thread_id=h.get("story_id") or h["objectID"], parent_id=h.get("parent_id"),
+        score=h.get("points"), author=h.get("author")))
+    n_hn += 1
+
+print(f"Hacker News: {len(hn_hits)} matches, {n_hn} retained")
+```
+
+## Manually archived community threads
+
+Two platform communities offer no public data feed and load their content with JavaScript, so relevant public threads are archived by hand in `data/manual/practitioner/<platform>/` and imported here.
+
+| Community | Platform | Collection method |
+|---|---|---|
+| Salesforce Trailblazer Community | Salesforce | Public threads archived manually |
+| Microsoft Dynamics 365 Community | Microsoft | Public threads archived manually |
+
+```{python}
+import_manual_folder("practitioner", practitioner_records)
+print("Total practitioner documents:", len(practitioner_records))
+```
+
+# Combining, cleaning, and saving the corpus
+
+All records are stacked into one table and cleaned in four steps: (1) very short fragments under five words (e.g. "thanks!") are removed; (2) duplicates are removed, both items collected twice and announcements republished on more than one vendor site; (3) documents outside the study window are removed; and (4) analysis columns are added: the month (for change over time) and flags for which platforms' AI products each document names.
+
+```{python}
+corpus_df = pd.DataFrame(vendor_records + practitioner_records)
+rows_collected = len(corpus_df)
+
+# (1) Remove very short fragments.
+corpus_df["n_words"] = corpus_df["text"].str.split().str.len().fillna(0).astype(int)
+corpus_df = corpus_df[corpus_df["n_words"] >= 5]
+
+# (2) Remove duplicate items and duplicate texts.
+corpus_df = corpus_df.drop_duplicates(subset="doc_id")
+corpus_df["text_hash"] = corpus_df["text"].str.lower().map(lambda t: hashlib.md5(t.encode()).hexdigest())
+corpus_df = corpus_df.drop_duplicates(subset=["corpus", "text_hash"]).drop(columns="text_hash")
+
+# (3) Keep the study window (undated documents are retained and counted below).
+d = corpus_df["date"].fillna("")
+corpus_df = corpus_df[(d == "") | ((d >= START_DATE) & (d <= (END_DATE or "9999-12-31")))]
+
+# (4) Analysis columns.
+corpus_df["month"] = corpus_df["date"].str[:7]
+for p in ["salesforce", "hubspot", "microsoft"]:
+    corpus_df[f"mentions_{p}"] = corpus_df.apply(
+        lambda r: p in platforms_mentioned(f"{r.title} {r.text}"), axis=1)
+corpus_df = corpus_df.sort_values(["corpus", "platform", "date"]).reset_index(drop=True)
+
+# Save as .csv (readable in Python, R, and Excel; utf-8-sig keeps special characters intact).
+suffix = "_TEST" if TEST_MODE else ""
+corpus_df.to_csv(PROCESSED / f"aicdc_corpus{suffix}.csv", index=False, encoding="utf-8-sig")
+
+print(f"Documents collected: {rows_collected:,}")
+print(f"Documents after cleaning: {len(corpus_df):,}")
+print(f"Documents without a date: {corpus_df['date'].isna().sum():,}")
+print("Saved to:", PROCESSED)
+```
+
+**Privacy.** No usernames are stored. Contributors are represented only by `author_hash`, a one-way code that allows unique contributors to be counted without identifying them, and usernames or e-mail addresses inside the text are replaced with `[USER]` and `[EMAIL]`. Only publicly accessible content is collected.
+
+# Description of the corpus
+
+## Structure
+
+```{python}
+#| output: asis
+structure = pd.DataFrame({
+    "column": corpus_df.columns,
+    "type": [str(t) for t in corpus_df.dtypes],
+    "non-missing": corpus_df.notna().sum().values,
+})
+show(structure)
+```
+
+## Documents by corpus and platform
+
+```{python}
+#| output: asis
+size_table = pd.crosstab(corpus_df["corpus"], corpus_df["platform"], margins=True, margins_name="Total")
+show(size_table, index=True)
+```
+
+## Documents by source and type
+
+```{python}
+#| output: asis
+by_source = (corpus_df.groupby(["corpus", "source", "source_type"])
+             .agg(documents=("doc_id", "count"), words=("n_words", "sum"),
+                  first=("date", "min"), last=("date", "max"))
+             .reset_index())
+show(by_source)
+```
+
+## Summary by sub-corpus
+
+```{python}
+#| output: asis
+summary = pd.DataFrame({
+    "documents": corpus_df.groupby("corpus")["doc_id"].count(),
+    "total words": corpus_df.groupby("corpus")["n_words"].sum(),
+    "median words per document": corpus_df.groupby("corpus")["n_words"].median(),
+    "unique contributors": corpus_df.groupby("corpus")["author_hash"].nunique(),
+    "first date": corpus_df.groupby("corpus")["date"].min(),
+    "last date": corpus_df.groupby("corpus")["date"].max(),
+}).T
+show(summary, index=True)
+```
+
+## Documents per month
+
+```{python}
+#| output: asis
+monthly = corpus_df.pivot_table(index="month", columns="corpus", values="doc_id",
+                                aggfunc="count", fill_value=0)
+show(monthly, index=True)
+```
+
+## Example documents
+
+```{python}
+#| output: asis
+examples = (corpus_df.groupby(["corpus", "platform"]).head(1)
+            [["corpus", "platform", "source", "date", "text"]]
+            .assign(text=lambda d: d["text"].str[:200] + "..."))
+show(examples, wide={"text": "3.6in"})
+```
+
+# Reproducibility
+
+```{python}
+import sys
+print("Collection run:", datetime.now().strftime("%Y-%m-%d %H:%M"))
+print("Python", sys.version.split()[0], "| pandas", pd.__version__, "| trafilatura", trafilatura.__version__)
+print("Mode:", "TEST" if TEST_MODE else "FULL", "| Window:", START_DATE, "to", END_DATE or "collection date")
+```

@@ -1,0 +1,5 @@
+platform,centroid_cosine,cross_pair_cosine,within_vendor,within_practitioner
+all,0.976,0.814,0.897,0.771
+salesforce,0.976,0.797,0.89,0.749
+hubspot,0.992,0.838,0.892,0.798
+microsoft,0.973,0.817,0.92,0.769

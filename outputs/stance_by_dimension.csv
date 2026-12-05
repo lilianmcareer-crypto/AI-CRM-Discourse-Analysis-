@@ -1,0 +1,5 @@
+llm_stance,usefulness,effort,cost,trust
+abandoning,1.0,0.5,0.5,0.5
+embracing,0.922,0.125,0.062,0.109
+experimenting,0.26,0.781,0.083,0.167
+resisting,0.617,0.128,0.277,0.234

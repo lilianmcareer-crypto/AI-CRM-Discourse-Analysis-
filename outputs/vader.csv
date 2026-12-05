@@ -1,0 +1,7 @@
+corpus,platform,units,mean_compound,share_negative,share_positive
+practitioner,hubspot,514,0.629,0.095,0.844
+practitioner,microsoft,105,0.507,0.114,0.79
+practitioner,salesforce,486,0.377,0.193,0.679
+vendor,hubspot,54,0.791,0.056,0.944
+vendor,microsoft,1076,0.908,0.014,0.981
+vendor,salesforce,2239,0.855,0.028,0.967

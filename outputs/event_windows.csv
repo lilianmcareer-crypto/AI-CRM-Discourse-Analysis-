@@ -1,0 +1,7 @@
+event,date,platforms,n_before,n_after,sent_before,sent_after,mw_p,usefulness_before,usefulness_after,effort_before,effort_after,cost_before,cost_after,trust_before,trust_after,jsd_before,jsd_after
+Agentforce & Breeze launch,2024-09-12,salesforce+hubspot,55,61,0.692,0.555,0.13352238404053335,0.309,0.393,0.382,0.344,0.091,0.131,0.127,0.082,,0.407
+Agentforce 2.0,2024-12-17,salesforce,28,74,0.476,0.296,0.1965581516252196,0.25,0.135,0.214,0.338,0.036,0.054,0.107,0.284,0.487,
+HubSpot credits for Customer Agent,2025-05-08,hubspot,54,94,0.675,0.601,0.6569335666099994,0.296,0.362,0.407,0.436,0.167,0.223,0.13,0.106,,
+Agentforce Flex Credits,2025-05-15,salesforce,52,38,0.544,0.407,0.24759346327447762,0.173,0.132,0.346,0.421,0.077,0.105,0.346,0.263,,0.631
+"Agentforce 3 (observability, governance)",2025-06-23,salesforce,43,47,0.568,0.325,0.06899740476006833,0.163,0.128,0.349,0.362,0.116,0.106,0.279,0.213,,0.702
+HubSpot credits extended to agents,2025-09-03,hubspot,106,171,0.632,0.627,0.7558337554997177,0.349,0.398,0.425,0.427,0.236,0.199,0.075,0.158,,

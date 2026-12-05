@@ -1,0 +1,6 @@
+# quarto render aicdc_final.qmd --profile paper
+format:
+  docx:
+    reference-doc: paper/Mkandla_Final_Paper.docx   # HICSS-formatted styles
+    output-file: aicdc_final_paper.docx
+    fig-dpi: 600

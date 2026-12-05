@@ -1,0 +1,5 @@
+dimension,llm_positive,dict_positive,pct_agree,kappa,dict_precision,dict_recall
+usefulness,123,96,0.63,0.209,0.562,0.439
+effort,112,105,0.63,0.199,0.505,0.473
+cost,36,45,0.897,0.558,0.556,0.694
+trust,38,47,0.843,0.357,0.404,0.5

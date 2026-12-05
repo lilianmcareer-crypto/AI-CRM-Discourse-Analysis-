@@ -1,0 +1,7 @@
+corpus,platform,d_usefulness,d_effort,d_cost,d_trust
+practitioner,hubspot,0.342,0.411,0.179,0.121
+practitioner,microsoft,0.343,0.286,0.152,0.143
+practitioner,salesforce,0.22,0.379,0.093,0.263
+vendor,hubspot,0.444,0.5,0.185,0.241
+vendor,microsoft,0.694,0.537,0.225,0.46
+vendor,salesforce,0.536,0.548,0.192,0.533

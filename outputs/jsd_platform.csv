@@ -1,0 +1,5 @@
+platform,vendor_units,practitioner_units,jsd,ci_low,ci_high,split_half_baseline
+all,3369,1109,0.404,0.379,0.439,0.004
+salesforce,2239,486,0.4,0.369,0.452,0.006
+hubspot,54,514,0.171,0.132,0.303,0.211
+microsoft,1076,105,0.454,0.395,0.578,0.014

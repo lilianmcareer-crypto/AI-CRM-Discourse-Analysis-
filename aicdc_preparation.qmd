@@ -1,0 +1,499 @@
+---
+title: "AICDC Data Preparation and Initial Analysis"
+subtitle: "Reproducibility document: data understanding and preparation (CRISP-DM steps 2-3)"
+author: "Lilian Mkandla"
+date: today
+format:
+  pdf:
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    geometry: margin=1in
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+        \DefineVerbatimEnvironment{OutputCode}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+execute:
+  echo: true
+  warning: false
+  message: false
+editor: source
+---
+
+# Overview
+
+This document prepares the AI-CRM Discourse Corpus (AICDC) produced by `aicdc_data_collection.qmd` and runs the initial exploratory analyses. It covers CRISP-DM steps 2 and 3: understanding the data and preparing it for modeling. The corpus has two parts. The *vendor* sub-corpus holds what Salesforce, HubSpot, and Microsoft say about their AI features (press releases, blogs, product pages, keynotes). The *practitioner* sub-corpus holds what admins, developers, and users say about those features (Reddit, Stack Exchange, and Hacker News posts). The aim is to compare the two and see where vendor promises and user experience differ.
+
+The table below lists each step, the technique it uses, the tool, and the research question (RQ) it supports.
+
+| Step | Technique | Tool | RQ |
+|---|---|---|---|
+| Cleaning and filtering | Regular expressions | Python `re` | All |
+| Preprocessing | Tokenization, stop words, lemmatization | NLTK | All |
+| Inductive analysis | Word frequencies, n-grams, tf-idf | scikit-learn | RQ1 |
+| Deductive analysis | Evaluation-dimension dictionary | quanteda (R) | RQ3 |
+| Sentiment | VADER lexicon | NLTK | RQ3 |
+| Named entities | Named entity recognition | spaCy | RQ1 |
+| Visualization | Line and bar charts | ggplot2 (R) | RQ1, RQ3, RQ4 |
+
+*Inductive* analysis lets the patterns come from the text itself, with no categories decided in advance. *Deductive* analysis starts from categories taken from the literature (here usefulness, effort, cost, and trust) and counts how often the text uses them.
+
+The document is rendered with the knitr engine so that R and Python chunks run together, with Python running in the `itec724` conda environment through reticulate. Inputs are read from `data/processed/aicdc_corpus.csv`; summary tables are written to `outputs/` and figures to `figures/`.
+
+# Setup
+
+## R and Python environments
+
+```{r}
+#| label: python-environment
+library(reticulate)
+# AICDC_PYTHON can point to a different interpreter; otherwise the itec724 conda environment is used.
+if (nzchar(Sys.getenv("AICDC_PYTHON"))) {
+  use_python(Sys.getenv("AICDC_PYTHON"), required = TRUE)
+} else {
+  use_condaenv("itec724", required = TRUE)
+}
+library(quanteda)
+library(readr)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+```
+
+The packages were installed once in the Console (not in a chunk): `quanteda`, `tidyverse`, and `reticulate` in R; `pandas`, `scikit-learn`, `nltk`, `spacy`, and `matplotlib` in the `itec724` environment, plus the spaCy model `en_core_web_sm` (`python -m spacy download en_core_web_sm`).
+
+```{python}
+#| label: python-libraries
+import json, re
+from collections import Counter
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import nltk
+from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, CountVectorizer, TfidfVectorizer
+
+DATA = Path("data/processed")
+OUT = Path("outputs"); OUT.mkdir(exist_ok=True)
+FIGS = Path("figures"); FIGS.mkdir(exist_ok=True)
+
+# NLTK resources used below (downloaded once; quiet if already present)
+for name in ["wordnet", "omw-1.4", "vader_lexicon"]:
+    _ = nltk.download(name, quiet=True)
+```
+
+# Data preparation
+
+## Cleaning and filtering
+
+Raw web text contains material that is not discourse: links, pasted code, and formatting symbols. If kept, these would show up as frequent "words" and distort every later count. Regular expressions (search patterns for text) remove URLs, code blocks, and markup characters.
+
+Three kinds of documents are then dropped:
+
+- **Non-English texts.** English text is full of common words such as *the*, *and*, and *is*. A text where fewer than 15% of words are such stop words is treated as non-English.
+- **Spam listings.** One Hacker News account posted lists of links in the pattern "*N* points by *user*". Texts with three or more such patterns are removed.
+- **Code-heavy posts.** Some Stack Overflow answers are mostly code. Texts where fewer than half of the words are alphabetic are removed.
+
+```{python}
+#| label: clean-filter
+df = pd.read_csv(DATA / "aicdc_corpus.csv", dtype=str)
+stats = {"docs_in": len(df)}
+
+def strip(t):
+    t = re.sub(r"https?://\S+|www\.\S+", " ", t)
+    t = re.sub(r"`{3}.*?`{3}", " ", t, flags=re.S)
+    t = re.sub(r"`[^`]*`", " ", t)
+    t = re.sub(r"[#*>_~|]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+df["clean"] = df.text.map(strip)
+
+def is_english(t):
+    w = re.findall(r"[a-z']+", t.lower())
+    return len(w) < 5 or sum(x in ENGLISH_STOP_WORDS for x in w) / len(w) >= 0.15
+
+english = df.clean.map(is_english)
+spam = df.clean.str.count(r"\d+ points? by \S+") >= 3
+alpha_share = df.clean.map(lambda t: sum(w.isalpha() for w in t.split()) / max(1, len(t.split())))
+code_heavy = alpha_share < 0.5
+stats["non_english"] = int((~english).sum())
+stats["spam_removed"] = int((english & spam).sum())
+stats["code_heavy_removed"] = int((english & ~spam & code_heavy).sum())
+df = df[english & ~spam & ~code_heavy].copy()
+stats["docs_kept"] = len(df)
+print({k: stats[k] for k in ["docs_in", "non_english", "spam_removed", "code_heavy_removed", "docs_kept"]})
+```
+
+*Result.* Of 1,661 documents, 19 non-English texts, 1 spam listing, and 5 code-heavy posts are removed, leaving 1,636 documents.
+
+## Segmentation
+
+A typical vendor document is about 1,000 words, while a typical practitioner post is about 80 words. When documents differ this much in length, any measure that counts documents gives long vendor articles too much weight. To make the units more comparable, vendor texts over 300 words are split into 200-word segments (a final piece shorter than 50 words is dropped). Practitioner posts are left whole. Each segment or post is called an *analysis unit*.
+
+```{python}
+#| label: segment
+rows = []
+for _, r in df.iterrows():
+    words = r.clean.split()
+    if r.corpus == "vendor" and len(words) > 300:
+        for k in range(0, len(words), 200):
+            chunk = words[k:k + 200]
+            if len(chunk) >= 50:
+                rows.append({**r.to_dict(), "segment": k // 200, "clean": " ".join(chunk)})
+    else:
+        rows.append({**r.to_dict(), "segment": 0})
+seg = pd.DataFrame(rows)
+stats["segments"] = len(seg)
+print(seg.corpus.value_counts())
+```
+
+*Result.* Segmentation produces 4,478 analysis units: 3,369 vendor segments and 1,109 practitioner posts.
+
+## Tokenization, stop words, and lemmatization
+
+This step turns each text into a list of comparable words.
+
+- **Lowercasing and tokenization.** Text is converted to lowercase and split into words (tokens), so that *Agent* and *agent* count as the same word.
+- **Compound terms.** Product names made of several words, such as *Prompt Builder* or *Copilot Studio*, are joined into one token (`prompt_builder`, `copilot_studio`). Otherwise they would be split into generic words like *prompt* and *builder*.
+- **Lemmatization.** Each word is reduced to its dictionary form (lemma) with NLTK's WordNet lemmatizer, so *agents* becomes *agent* and *integrations* becomes *integration*. This combines word forms that mean the same thing. A few words keep their original form because their lemma changes the meaning in this domain (for example, *sales* would become *sale* and *media* would become *medium*).
+- **Stop words.** Very common words (*the*, *and*, *is*) and words that carry no meaning here (*thanks*, *just*, the vendor names themselves) are removed, because they appear everywhere and do not distinguish the sub-corpora.
+
+Two versions of each text are kept. `lemmas_all` keeps every word and is used by the dictionary, so that phrases such as "set up" and "pay for" can still be matched. `tokens` has stop words removed and is used for word frequencies and tf-idf.
+
+```{python}
+#| label: tokenize-lemmatize
+from nltk.stem import WordNetLemmatizer
+lem = WordNetLemmatizer()
+
+COMPOUNDS = {"prompt builder": "prompt_builder", "agent builder": "agent_builder", "copilot studio": "copilot_studio",
+             "data cloud": "data_cloud", "einstein copilot": "einstein_copilot", "trust layer": "trust_layer",
+             "dynamics 365": "dynamics_365", "copilot for sales": "copilot_for_sales", "sales cloud": "sales_cloud",
+             "service cloud": "service_cloud", "ai agents": "ai_agent", "ai agent": "ai_agent"}
+CUSTOM_STOP = {"just", "like", "use", "using", "used", "get", "got", "know", "think", "want", "need", "make", "really",
+               "thanks", "thank", "hi", "hello", "yes", "does", "did", "doing", "going", "way", "thing", "lot", "new",
+               "also", "one", "help", "dont", "doesnt", "didnt", "isnt", "cant", "wont", "youre", "thats", "theres",
+               "ive", "im", "salesforce", "hubspot", "microsoft", "com", "www", "https", "http", "amp", "nbsp", "etc",
+               "said", "say"}
+STOP = set(ENGLISH_STOP_WORDS) | CUSTOM_STOP
+
+def lemmas(t):
+    t = t.lower()
+    for a, b in COMPOUNDS.items():
+        t = t.replace(a, b)
+    words = [w.replace("'", "") for w in re.findall(r"[a-z][a-z0-9_']*", t)]
+    return [w if w in KEEP else lem.lemmatize(w) for w in words if w]
+
+# Words whose lemma would change their meaning in this domain (e.g., "sales" -> "sale", "media" -> "medium")
+KEEP = {"sales", "media", "analytics", "news", "business", "series", "always"}
+
+seg["lemmas_all"] = seg.clean.map(lemmas)
+seg["tokens"] = seg.lemmas_all.map(lambda ws: [w for w in ws if w not in STOP and len(w) > 2])
+stats["raw_tokens"] = int(seg.clean.str.split().str.len().sum())
+stats["clean_tokens"] = int(seg.tokens.str.len().sum())
+stats["vocab"] = int(len(set(w for ts in seg.tokens for w in ts)))
+print({k: stats[k] for k in ["segments", "raw_tokens", "clean_tokens", "vocab"]})
+
+# Prepared documents for the R analyses
+(seg.assign(lemma_text=seg.lemmas_all.map(" ".join), unit_id=seg.doc_id + "_" + seg.segment.astype(str))
+    [["unit_id", "doc_id", "corpus", "platform", "month", "lemma_text"]]
+    .to_csv(OUT / "prepared_units.csv", index=False))
+df.groupby(["month", "corpus"]).size().unstack(fill_value=0).to_csv(OUT / "monthly.csv")
+```
+
+*Result.* The 771,870 raw tokens are reduced to 403,596 content tokens, with a vocabulary of 15,436 distinct terms. The prepared texts are saved to `outputs/prepared_units.csv` for the R analyses below, and monthly document counts are saved for Figure 2.
+
+# Inductive analysis (RQ1)
+
+RQ1 asks which themes dominate each sub-corpus and how they differ. The three techniques in this section answer that question from the text itself, without predefined categories.
+
+## Word frequencies and bigrams
+
+A word frequency is how often a word appears. Because the vendor sub-corpus is about five times larger than the practitioner sub-corpus, raw counts are not comparable, so each count is expressed *per 1,000 tokens*. A *bigram* is a pair of words that appear next to each other (for example, *customer service*). Bigrams show context that single words miss: *real* and *time* on their own say little, but *real time* is a product claim.
+
+```{python}
+#| label: frequencies
+freq = {}
+for c, g in seg.groupby("corpus"):
+    cnt = Counter(w for ts in g.tokens for w in ts); tot = sum(cnt.values())
+    freq[c] = [(w, round(n / tot * 1000, 2)) for w, n in cnt.most_common(15)]
+    bg = Counter(" ".join(b) for ts in g.tokens for b in zip(ts, ts[1:])); btot = sum(bg.values())
+    freq[c + "_bigrams"] = [(b, round(n / btot * 1000, 2)) for b, n in bg.most_common(10)]
+stats["freq"] = freq
+for c in ["vendor", "practitioner"]:
+    print(c, "words:", [w for w, _ in freq[c][:10]])
+    print(c, "bigrams:", [b for b, _ in freq[c + "_bigrams"][:8]])
+```
+
+*Interpretation.* Both sub-corpora share core vocabulary (*agent*, *data*, *time*, *team*), which confirms they discuss the same products. The bigrams differ, though. Vendor bigrams describe markets and business value (*customer service*, *real time*, *agentic enterprise*, *contact center*), while practitioner bigrams describe configuration tasks (*prompt template*, *permission set*, *data library*, *apex class*). Vendors talk about what the AI will achieve; practitioners talk about how to make it work.
+
+## tf-idf
+
+Frequency alone favors words that are common everywhere. *Term frequency-inverse document frequency* (tf-idf) corrects for this: a word scores high when it is frequent in one document but rare in the others, so tf-idf finds the words that *distinguish* one group from another.
+
+Here, all the text for each sub-corpus and platform combination (for example, vendor-Salesforce or practitioner-Microsoft) is joined into one document, and tf-idf is computed with scikit-learn's `TfidfVectorizer`. Three choices keep the results meaningful:
+
+- The HubSpot vendor group is left out because it has only five documents, three of them engineering-blog posts that do not represent HubSpot's marketing voice.
+- A term must appear in at least five analysis units, so that a word used heavily by one person or one article cannot dominate.
+- Terms are ranked by the gap between their average vendor score and their average practitioner score. A large positive gap marks a vendor term; a large negative gap marks a practitioner term.
+
+```{python}
+#| label: tfidf
+grp = (seg[seg.platform != "multi"].groupby(["corpus", "platform"]).tokens
+       .apply(lambda s: " ".join(" ".join(t) for t in s)).drop(index=("vendor", "hubspot")))
+cv5 = CountVectorizer(token_pattern=r"\S+", min_df=5).fit(seg.tokens.map(" ".join))
+tv = TfidfVectorizer(token_pattern=r"\S+", sublinear_tf=True, vocabulary=cv5.vocabulary_)
+X = tv.fit_transform(grp.values)
+tf = pd.DataFrame(X.toarray(), index=grp.index, columns=tv.get_feature_names_out())
+diff = tf.loc["vendor"].mean() - tf.loc["practitioner"].mean()
+top = pd.concat([
+    pd.DataFrame({"corpus": "vendor", "term": diff.nlargest(10).index, "tfidf_diff": diff.nlargest(10).values}),
+    pd.DataFrame({"corpus": "practitioner", "term": diff.nsmallest(10).index, "tfidf_diff": -diff.nsmallest(10).values}),
+])
+top.to_csv(OUT / "tfidf_top.csv", index=False)
+print(top.to_string(index=False))
+```
+
+*Interpretation.* The two sides use different registers (Figure 3). Vendor language is executive and market-facing: *satisfaction*, *Gartner*, *president*, *officer*, *retailer*, *sustainability*. These words cite analysts, quote executives, and point to customer outcomes, the typical tools of an organizing vision that seeks legitimacy. Practitioner language is technical and conversational: *property*, *json*, *api*, *imo*, *kinda*, *actually*. These are the words of people building and troubleshooting, often in an informal tone.
+
+# Deductive analysis: evaluation-dimension dictionary (RQ3)
+
+RQ3 asks how practitioners evaluate AI-enabled CRM. The literature on technology adoption points to four dimensions people use to judge a new system:
+
+- **Usefulness:** does it improve the work (productivity, time saved, return on investment)?
+- **Effort:** how hard is it to set up, configure, and integrate?
+- **Cost:** what does it cost (pricing, licenses, credits)?
+- **Trust:** are its outputs accurate, and are data security and governance in place?
+
+A *dictionary* is a list of words and phrases for each dimension. Counting matches shows how much attention each side gives each dimension. The dictionary is built with quanteda in R and applied to the lemmatized texts in four steps:
+
+1. `dictionary()` defines the terms. An asterisk is a wildcard, so `configur*` matches *configure*, *configuration*, and *configuring*.
+2. `tokens_lookup()` replaces every matching word or phrase with its dimension name. It is used instead of a simple word count so that two-word entries such as "set up" and "per conversation" match as phrases.
+3. `dfm()` builds a document-feature matrix (a table of counts per unit), and `dfm_group()` adds the counts up by sub-corpus and platform.
+4. Counts are divided by the number of words in each group and multiplied by 1,000, so that the much larger vendor sub-corpus is not favored.
+
+```{r}
+#| label: dictionary
+units <- read_csv("outputs/prepared_units.csv", show_col_types = FALSE) %>%
+  filter(platform != "multi", !is.na(lemma_text))
+
+corp <- corpus(units, docid_field = "unit_id", text_field = "lemma_text")
+toks <- tokens(corp, what = "fastestword")
+docvars(toks, "group") <- paste(docvars(toks, "corpus"), docvars(toks, "platform"), sep = "|")
+
+dim_dict <- dictionary(list(
+  usefulness = c("useful", "helpful", "productivity", "productive", "efficient", "efficiency", "save time",
+                 "time saving", "automate*", "automation", "value", "valuable", "benefit*", "roi", "faster",
+                 "outcome*", "game changer"),
+  effort     = c("setup", "set up", "configur*", "implement*", "complex*", "complicated", "difficult*",
+                 "learning curve", "integrat*", "documentation", "deploy*", "customiz*", "troubleshoot*"),
+  cost       = c("price", "pricing", "priced", "cost*", "expensive", "cheap*", "licen*", "credit*",
+                 "per conversation", "budget*", "subscription*", "fee", "pay for", "paid"),
+  trust      = c("trust*", "hallucinat*", "accurate", "accuracy", "wrong", "error*", "reliab*", "secur*",
+                 "privacy", "governance", "compliance", "guardrail*", "risk*", "bias*", "transparen*")
+))
+
+# Step 1: look up dictionary terms (phrases included); Step 2: DFM; Step 3: group by corpus and platform
+dim_dfm <- tokens_lookup(toks, dictionary = dim_dict) %>%
+  dfm() %>%
+  dfm_group(groups = group)
+
+words_per_group <- tibble(group = docvars(toks, "group"), n = ntoken(toks)) %>%
+  group_by(group) %>% summarise(words = sum(n))
+
+dict_rates <- convert(dim_dfm, to = "data.frame") %>%
+  rename(group = doc_id) %>%
+  left_join(words_per_group, by = "group") %>%
+  separate(group, into = c("corpus", "platform"), sep = "\\|")
+
+# Corpus-level rows (all platforms combined)
+dict_rates <- bind_rows(
+  dict_rates,
+  dict_rates %>% group_by(corpus) %>%
+    summarise(across(c(usefulness, effort, cost, trust, words), sum)) %>% mutate(platform = "all")
+) %>%
+  mutate(across(c(usefulness, effort, cost, trust), ~ round(.x / words * 1000, 2)))
+
+write_csv(dict_rates, "outputs/dict_rates.csv")
+dict_rates
+```
+
+*Interpretation.* The results support the first working proposition (P1), that vendors stress usefulness and trust while practitioners stress effort and cost (Figure 4). Per 1,000 words, vendors use more than twice as much trust language as practitioners (6.9 versus 3.0) and more usefulness language (6.3 versus 4.7). Practitioners mention cost nearly twice as often (3.0 versus 1.7) and effort more often (6.6 versus 5.4). Platform rows add detail: HubSpot practitioners discuss cost the most (4.1), and Salesforce practitioners discuss effort (7.4) and trust (4.7) the most. These counts are preliminary. The dictionary will be checked against hand-coded posts, and vendor trust words may describe security promises rather than judgments about output quality.
+
+# Sentiment analysis (RQ3)
+
+Sentiment analysis measures the emotional tone of a text. VADER (Valence Aware Dictionary and sEntiment Reasoner) is a lexicon-based tool: each word has a positive or negative score, and rules adjust for intensifiers (*very good*), negation (*not good*), capitals, and punctuation. VADER was designed for short social media text, which suits the practitioner posts.
+
+For each analysis unit VADER returns a *compound* score from -1 (most negative) to +1 (most positive). Following the standard cut-offs, a unit is negative when its score is -0.05 or lower and positive when it is 0.05 or higher. The table reports the mean score and the share of negative and positive units for each sub-corpus and platform.
+
+```{python}
+#| label: vader
+from nltk.sentiment import SentimentIntensityAnalyzer
+sia = SentimentIntensityAnalyzer()
+seg["compound"] = seg.clean.map(lambda t: sia.polarity_scores(t)["compound"])
+vader = (seg[seg.platform != "multi"].groupby(["corpus", "platform"])
+         .agg(units=("compound", "size"), mean_compound=("compound", "mean"),
+              share_negative=("compound", lambda s: (s <= -0.05).mean()),
+              share_positive=("compound", lambda s: (s >= 0.05).mean()))
+         .round(3).reset_index())
+vader.to_csv(OUT / "vader.csv", index=False)
+print(vader.to_string(index=False))
+```
+
+*Interpretation.* Vendor texts are almost uniformly positive: mean scores are 0.86 for Salesforce and 0.91 for Microsoft, and fewer than 3% of Salesforce and Microsoft vendor units are negative. Practitioner tone is far more mixed. Mean scores range from 0.38 (Salesforce) to 0.63 (HubSpot), and 19% of Salesforce practitioner units are negative. Two cautions apply. Practitioner posts often ask for help, and polite phrasing (*thanks*, *appreciate*) lifts their scores. A general lexicon also misses domain terms, so the next step scores sentiment at sentence level within each evaluation dimension.
+
+# Named entity recognition preview (RQ1)
+
+Named entity recognition (NER) finds the names of real-world things in text and labels them by type, such as person, organization, product, or place. spaCy's small English model (`en_core_web_sm`) is a pre-trained statistical model that does this. Here only organizations (ORG) and products (PRODUCT) are kept, because they show which companies, products, and technologies each side talks about. For each entity, the table reports how many analysis units mention it and what share of all units that is.
+
+```{python}
+#| label: ner
+import spacy
+nlp = spacy.load("en_core_web_sm", disable=["parser", "lemmatizer"])
+ents = []
+for doc, (_, r) in zip(nlp.pipe(seg.clean.str[:5000], batch_size=64), seg.iterrows()):
+    found = {e.text.strip().lower() for e in doc.ents if e.label_ in ("ORG", "PRODUCT") and len(e.text.strip()) > 1}
+    ents += [{"corpus": r.corpus, "unit": r.doc_id + "_" + str(r.segment), "entity": e} for e in found]
+ents = pd.DataFrame(ents)
+units_per_corpus = seg.groupby("corpus").size()
+ner_top = (ents.groupby(["corpus", "entity"]).unit.nunique().rename("units").reset_index()
+           .assign(share=lambda d: (d.units / d.corpus.map(units_per_corpus)).round(3))
+           .sort_values(["corpus", "units"], ascending=[True, False]).groupby("corpus").head(10))
+ner_top.to_csv(OUT / "ner_top.csv", index=False)
+print(ner_top.to_string(index=False))
+json.dump(stats, open(OUT / "stats.json", "w"), indent=1, default=str)
+```
+
+*Interpretation.* Vendors most often name AI (31% of units), Salesforce, Agentforce, Microsoft, Copilot, and Slack: their own products and brands. Practitioners most often name HubSpot (30% of units), followed by AI, CRM, Agentforce, and API. Mentions of *API* and *MCP* (Model Context Protocol) in practitioner posts point again to integration work. The small model also makes mistakes (for example, tagging *UI* as an organization), so these lists are a preview. A custom entity list for CRM products will be added before the final analysis.
+
+# Figures
+
+## Conceptual framework
+
+Figure 1 summarizes the study's logic. The vendor *organizing vision* (the shared story vendors tell about AI-enabled CRM) is compared with practitioner evaluations; the difference between them is the *discourse gap*. Practitioner evaluations then relate to adoption stance (embracing, experimenting, resisting, or abandoning). Platform and time are moderators: the gap may differ by vendor and change after launches and pricing events.
+
+```{python}
+#| label: fig-framework
+#| fig-show: hide
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.patches import FancyBboxPatch, FancyArrowPatch
+plt.rcParams["font.family"] = "DejaVu Sans"
+W, H = 3.3, 3.4
+fig = plt.figure(figsize=(W, H), dpi=600); ax = fig.add_axes([0, 0, 1, 1])
+ax.set_xlim(0, W); ax.set_ylim(0, H); ax.axis("off")
+NAVY, DASH = "#1F3A5F", "#4F6D8F"
+def box(x, y, w, h, title, sub, tag=None, dashed=False, fc="white"):
+    ax.add_patch(FancyBboxPatch((x, y), w, h, boxstyle="round,pad=0.008,rounding_size=0.04", fc=fc,
+                                ec=DASH if dashed else NAVY, lw=0.9, ls=(0, (3, 2)) if dashed else "-"))
+    ax.text(x + w / 2, y + h - 0.07, title, ha="center", va="top", fontsize=6.6, fontweight="bold", color="#1B1F3B")
+    ax.text(x + w / 2, y + h - 0.25, sub, ha="center", va="top", fontsize=5.2, color="#333333", linespacing=1.2)
+    if tag:
+        ax.text(x + w - 0.04, y + 0.05, tag, ha="right", va="bottom", fontsize=5, color=NAVY, fontweight="bold")
+def arrow(x1, y1, x2, y2, dashed=False):
+    ax.add_patch(FancyArrowPatch((x1, y1), (x2, y2), arrowstyle="-|>", mutation_scale=7, lw=1.0,
+                                 color=DASH if dashed else NAVY, ls=(0, (3, 2)) if dashed else "-",
+                                 shrinkA=0, shrinkB=0))
+x0, bw, bh = 0.95, 2.25, 0.58
+ys = [2.72, 1.92, 1.12, 0.32]
+box(x0, ys[0], bw, bh, "Vendor organizing vision", "promises, use cases,\nautonomy claims, legitimacy cues", "RQ1", fc="#EEF1F8")
+box(x0, ys[1], bw, bh, "Discourse gap", "theme-distribution divergence,\nsemantic distance", "RQ1-RQ2")
+box(x0, ys[2], bw, bh, "Practitioner evaluations", "usefulness, effort, cost, trust", "RQ3, RQ5")
+box(x0, ys[3], bw, bh, "Adoption stance", "embracing, experimenting,\nresisting, abandoning", "RQ3.3", fc="#EEF1F8")
+for a, b in zip(ys[:-1], ys[1:]):
+    arrow(x0 + bw / 2, a - 0.005, x0 + bw / 2, b + bh + 0.005)
+box(0.05, 2.0, 0.72, 0.62, "Platform", "type,\nopenness,\ncomplementarity", dashed=True)
+box(0.05, 0.85, 0.72, 0.62, "Time", "early vs. late,\nmaturity,\nexperience", "RQ4", dashed=True)
+arrow(0.78, 2.31, x0 - 0.01, ys[1] + bh / 2, dashed=True)
+arrow(0.78, 1.16, x0 - 0.01, ys[2] + bh / 2, dashed=True)
+fig.savefig(FIGS / "fig1_framework.png", dpi=600, bbox_inches="tight", pad_inches=0.02)
+```
+
+## Initial data visualizations (ggplot2)
+
+The remaining figures are drawn with ggplot2 in R from the tables saved above. A shared theme and two fixed colors (purple for vendor, teal for practitioner) keep the figures consistent with each other and with the presentation.
+
+```{r}
+#| label: fig-theme
+VEN <- "#5B3FA0"; PRA <- "#0F8B7A"
+theme_aicdc <- theme_minimal(base_size = 7) +
+  theme(panel.grid.minor = element_blank(), panel.grid.major.x = element_blank(),
+        legend.position = "top", legend.title = element_blank(),
+        legend.key.size = unit(0.3, "cm"), plot.margin = margin(2, 4, 2, 2))
+```
+
+Figure 2 shows documents per month for each sub-corpus, with dotted lines at the two main launch events. It shows when discussion took place and supports the time comparisons planned for RQ4.
+
+```{r}
+#| label: fig-monthly
+monthly <- read_csv("outputs/monthly.csv", show_col_types = FALSE) %>%
+  mutate(month = as.Date(paste0(month, "-01"))) %>%
+  pivot_longer(c(vendor, practitioner), names_to = "corpus", values_to = "documents") %>%
+  mutate(corpus = factor(corpus, c("practitioner", "vendor"), c("Practitioner", "Vendor")))
+events <- tibble(date = as.Date(c("2023-03-01", "2024-09-01")),
+                 label = c("D365 Copilot\nannounced", "Agentforce &\nBreeze launch"))
+p <- ggplot(monthly, aes(month, documents, colour = corpus, linetype = corpus)) +
+  geom_vline(data = events, aes(xintercept = date), colour = "grey60", linetype = "dotted", linewidth = 0.3) +
+  geom_text(data = events, aes(x = date, y = Inf, label = label), inherit.aes = FALSE,
+            hjust = -0.05, vjust = 1.1, size = 1.9, colour = "grey30", lineheight = 0.9) +
+  geom_line(linewidth = 0.5) +
+  scale_colour_manual(values = c(Practitioner = PRA, Vendor = VEN)) +
+  scale_linetype_manual(values = c(Practitioner = "solid", Vendor = "dashed")) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y") +
+  labs(x = NULL, y = "Documents per month") + theme_aicdc
+ggsave("figures/fig2_monthly.png", p, width = 3.3, height = 1.8, dpi = 600, bg = "white")
+p
+```
+
+*Reading Figure 2.* Practitioner discussion rises sharply after the September 2024 launch of Agentforce and Breeze and peaks in 2025. Vendor output grows later, through 2025 and 2026. The launches therefore mark a natural break for before-and-after comparisons.
+
+Figure 3 shows the ten terms with the largest tf-idf gap on each side. Longer bars mean the term is more distinctive for that sub-corpus.
+
+```{r}
+#| label: fig-tfidf
+tfidf <- read_csv("outputs/tfidf_top.csv", show_col_types = FALSE) %>%
+  mutate(corpus = factor(corpus, c("vendor", "practitioner"), c("Vendor", "Practitioner")),
+         term = reorder(paste(term, corpus, sep = "___"), tfidf_diff))
+p <- ggplot(tfidf, aes(tfidf_diff * 100, term, fill = corpus)) +
+  geom_col(width = 0.7, show.legend = FALSE) +
+  facet_wrap(~ corpus, scales = "free_y") +
+  scale_y_discrete(labels = function(x) sub("___.*$", "", x)) +
+  scale_fill_manual(values = c(Vendor = VEN, Practitioner = PRA)) +
+  labs(x = "tf-idf gap (x100)", y = NULL) + theme_aicdc +
+  theme(strip.text = element_text(face = "bold", size = 7), panel.grid.major.y = element_blank())
+ggsave("figures/fig3_tfidf.png", p, width = 3.3, height = 2.0, dpi = 600, bg = "white")
+p
+```
+
+Figure 4 compares the dictionary rates for the four evaluation dimensions, with all platforms combined.
+
+```{r}
+#| label: fig-dictionary
+dims <- dict_rates %>% filter(platform == "all") %>%
+  pivot_longer(c(usefulness, effort, cost, trust), names_to = "dimension", values_to = "rate") %>%
+  mutate(dimension = factor(dimension, c("usefulness", "effort", "cost", "trust"),
+                            c("Usefulness", "Effort", "Cost", "Trust")),
+         corpus = factor(corpus, c("vendor", "practitioner"), c("Vendor", "Practitioner")))
+p <- ggplot(dims, aes(dimension, rate, fill = corpus)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  geom_text(aes(label = sprintf("%.1f", rate)), position = position_dodge(width = 0.8),
+            vjust = -0.4, size = 1.9) +
+  scale_fill_manual(values = c(Vendor = VEN, Practitioner = PRA)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(x = NULL, y = "Term matches per 1,000 words") + theme_aicdc
+ggsave("figures/fig4_dictionary.png", p, width = 3.3, height = 1.8, dpi = 600, bg = "white")
+p
+```
+
+*Reading Figure 4.* Vendor bars are taller for usefulness and trust, and practitioner bars are taller for effort and cost: the pattern predicted by P1.
+
+# Reproducibility
+
+The block below records when the document was rendered and the main software versions, so the results can be reproduced.
+
+```{r}
+#| label: session-info
+cat("Rendered:", format(Sys.time(), "%Y-%m-%d %H:%M"), "\n")
+cat("R", as.character(getRversion()), "| quanteda", as.character(packageVersion("quanteda")),
+    "| ggplot2", as.character(packageVersion("ggplot2")), "\n")
+cat("Python:", py_config()$python, "\n")
+```

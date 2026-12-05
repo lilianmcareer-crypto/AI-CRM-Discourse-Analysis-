@@ -1,0 +1,5 @@
+project:
+  type: default
+  render: [aicdc_final.qmd]
+execute:
+  freeze: auto

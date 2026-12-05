@@ -1,0 +1,8 @@
+# quarto render aicdc_final.qmd --profile repro
+format:
+  html:
+    output-file: aicdc_final_reproducibility.html
+    toc: true
+    toc-depth: 3
+    code-tools: true
+    embed-resources: true

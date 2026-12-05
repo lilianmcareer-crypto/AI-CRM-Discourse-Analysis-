@@ -1,0 +1,268 @@
+{
+ "jsd": [
+  {
+   "platform": "all",
+   "vendor_units": 3369,
+   "practitioner_units": 1109,
+   "jsd": 0.404,
+   "ci_low": 0.379,
+   "ci_high": 0.439,
+   "split_half_baseline": 0.004
+  },
+  {
+   "platform": "salesforce",
+   "vendor_units": 2239,
+   "practitioner_units": 486,
+   "jsd": 0.4,
+   "ci_low": 0.369,
+   "ci_high": 0.452,
+   "split_half_baseline": 0.006
+  },
+  {
+   "platform": "hubspot",
+   "vendor_units": 54,
+   "practitioner_units": 514,
+   "jsd": 0.171,
+   "ci_low": 0.132,
+   "ci_high": 0.303,
+   "split_half_baseline": 0.211
+  },
+  {
+   "platform": "microsoft",
+   "vendor_units": 1076,
+   "practitioner_units": 105,
+   "jsd": 0.454,
+   "ci_low": 0.395,
+   "ci_high": 0.578,
+   "split_half_baseline": 0.014
+  }
+ ],
+ "sim": [
+  {
+   "platform": "all",
+   "centroid_cosine": 0.976,
+   "cross_pair_cosine": 0.814,
+   "within_vendor": 0.897,
+   "within_practitioner": 0.771
+  },
+  {
+   "platform": "salesforce",
+   "centroid_cosine": 0.976,
+   "cross_pair_cosine": 0.797,
+   "within_vendor": 0.89,
+   "within_practitioner": 0.749
+  },
+  {
+   "platform": "hubspot",
+   "centroid_cosine": 0.992,
+   "cross_pair_cosine": 0.838,
+   "within_vendor": 0.892,
+   "within_practitioner": 0.798
+  },
+  {
+   "platform": "microsoft",
+   "centroid_cosine": 0.973,
+   "cross_pair_cosine": 0.817,
+   "within_vendor": 0.92,
+   "within_practitioner": 0.769
+  }
+ ],
+ "dim_sent_tests": {
+  "usefulness": 1.4084311366450338e-09,
+  "effort": 1.8103730901816038e-15,
+  "cost": 0.001615614337950685,
+  "trust": 2.54945820974274e-41
+ },
+ "agree": [
+  {
+   "dimension": "usefulness",
+   "llm_positive": 123,
+   "dict_positive": 96,
+   "pct_agree": 0.63,
+   "kappa": 0.209,
+   "dict_precision": 0.562,
+   "dict_recall": 0.439
+  },
+  {
+   "dimension": "effort",
+   "llm_positive": 112,
+   "dict_positive": 105,
+   "pct_agree": 0.63,
+   "kappa": 0.199,
+   "dict_precision": 0.505,
+   "dict_recall": 0.473
+  },
+  {
+   "dimension": "cost",
+   "llm_positive": 36,
+   "dict_positive": 45,
+   "pct_agree": 0.897,
+   "kappa": 0.558,
+   "dict_precision": 0.556,
+   "dict_recall": 0.694
+  },
+  {
+   "dimension": "trust",
+   "llm_positive": 38,
+   "dict_positive": 47,
+   "pct_agree": 0.843,
+   "kappa": 0.357,
+   "dict_precision": 0.404,
+   "dict_recall": 0.5
+  }
+ ],
+ "stance_chi2": {
+  "chi2": 25.58,
+  "df": 4,
+  "p": 3.843034353047463e-05
+ },
+ "events": [
+  {
+   "event": "Agentforce & Breeze launch",
+   "date": "2024-09-12",
+   "platforms": "salesforce+hubspot",
+   "n_before": 55,
+   "n_after": 61,
+   "sent_before": 0.692,
+   "sent_after": 0.555,
+   "mw_p": 0.13352238404053335,
+   "usefulness_before": 0.309,
+   "usefulness_after": 0.393,
+   "effort_before": 0.382,
+   "effort_after": 0.344,
+   "cost_before": 0.091,
+   "cost_after": 0.131,
+   "trust_before": 0.127,
+   "trust_after": 0.082,
+   "jsd_before": NaN,
+   "jsd_after": 0.407
+  },
+  {
+   "event": "Agentforce 2.0",
+   "date": "2024-12-17",
+   "platforms": "salesforce",
+   "n_before": 28,
+   "n_after": 74,
+   "sent_before": 0.476,
+   "sent_after": 0.296,
+   "mw_p": 0.1965581516252196,
+   "usefulness_before": 0.25,
+   "usefulness_after": 0.135,
+   "effort_before": 0.214,
+   "effort_after": 0.338,
+   "cost_before": 0.036,
+   "cost_after": 0.054,
+   "trust_before": 0.107,
+   "trust_after": 0.284,
+   "jsd_before": 0.487,
+   "jsd_after": NaN
+  },
+  {
+   "event": "HubSpot credits for Customer Agent",
+   "date": "2025-05-08",
+   "platforms": "hubspot",
+   "n_before": 54,
+   "n_after": 94,
+   "sent_before": 0.675,
+   "sent_after": 0.601,
+   "mw_p": 0.6569335666099994,
+   "usefulness_before": 0.296,
+   "usefulness_after": 0.362,
+   "effort_before": 0.407,
+   "effort_after": 0.436,
+   "cost_before": 0.167,
+   "cost_after": 0.223,
+   "trust_before": 0.13,
+   "trust_after": 0.106,
+   "jsd_before": NaN,
+   "jsd_after": NaN
+  },
+  {
+   "event": "Agentforce Flex Credits",
+   "date": "2025-05-15",
+   "platforms": "salesforce",
+   "n_before": 52,
+   "n_after": 38,
+   "sent_before": 0.544,
+   "sent_after": 0.407,
+   "mw_p": 0.24759346327447762,
+   "usefulness_before": 0.173,
+   "usefulness_after": 0.132,
+   "effort_before": 0.346,
+   "effort_after": 0.421,
+   "cost_before": 0.077,
+   "cost_after": 0.105,
+   "trust_before": 0.346,
+   "trust_after": 0.263,
+   "jsd_before": NaN,
+   "jsd_after": 0.631
+  },
+  {
+   "event": "Agentforce 3 (observability, governance)",
+   "date": "2025-06-23",
+   "platforms": "salesforce",
+   "n_before": 43,
+   "n_after": 47,
+   "sent_before": 0.568,
+   "sent_after": 0.325,
+   "mw_p": 0.06899740476006833,
+   "usefulness_before": 0.163,
+   "usefulness_after": 0.128,
+   "effort_before": 0.349,
+   "effort_after": 0.362,
+   "cost_before": 0.116,
+   "cost_after": 0.106,
+   "trust_before": 0.279,
+   "trust_after": 0.213,
+   "jsd_before": NaN,
+   "jsd_after": 0.702
+  },
+  {
+   "event": "HubSpot credits extended to agents",
+   "date": "2025-09-03",
+   "platforms": "hubspot",
+   "n_before": 106,
+   "n_after": 171,
+   "sent_before": 0.632,
+   "sent_after": 0.627,
+   "mw_p": 0.7558337554997177,
+   "usefulness_before": 0.349,
+   "usefulness_after": 0.398,
+   "effort_before": 0.425,
+   "effort_after": 0.427,
+   "cost_before": 0.236,
+   "cost_after": 0.199,
+   "trust_before": 0.075,
+   "trust_after": 0.158,
+   "jsd_before": NaN,
+   "jsd_after": NaN
+  }
+ ],
+ "sentiment_trend": {
+  "salesforce": {
+   "rho": -0.053,
+   "p": 0.24747173179416737,
+   "n": 486
+  },
+  "hubspot": {
+   "rho": 0.006,
+   "p": 0.889656748332741,
+   "n": 514
+  },
+  "microsoft": {
+   "rho": 0.071,
+   "p": 0.47039922742691914,
+   "n": 105
+  }
+ },
+ "pre_post_launch": {
+  "n_pre": 169,
+  "n_post": 940,
+  "sent_pre": 0.545,
+  "sent_post": 0.5,
+  "neg_pre": 0.089,
+  "neg_post": 0.149,
+  "p": 0.6071089148446085
+ },
+ "n_dim_sentences": 12637
+}
