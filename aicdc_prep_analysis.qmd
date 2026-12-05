@@ -1,0 +1,635 @@
+---
+title: "AI-CRM Discourse Corpus (AICDC): Data Preparation and Analysis"
+subtitle: "Reproducibility document for *From Organizing Vision to User Reality: A Text-Mining Comparison of Vendor and Practitioner Discourse on AI-Enabled CRM*"
+author: "Lilian Mkandla"
+date: today
+format:
+  pdf:
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    geometry: margin=1in
+    fontsize: 10pt
+    colorlinks: true
+    fig-pos: "H"
+    include-in-header:
+      text: |
+        \usepackage{float}
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+        \DefineVerbatimEnvironment{OutputCode}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+jupyter: python3
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+# Overview
+
+This document reproduces the data preparation and analysis behind the final paper. It follows CRISP-DM steps 2 to 5: data understanding, data preparation, modeling, and evaluation. Each section is tied to the research questions (RQs) in the paper:
+
+| RQ | Question | Techniques |
+|---|---|---|
+| RQ1 | Which themes dominate vendor and practitioner discourse? | Word frequencies, bigrams, tf-idf; BERTopic |
+| RQ2 | How large is the discourse gap, and which themes drive it? | Jensen-Shannon divergence (JSD), bootstrap; word embeddings |
+| RQ3 | How do practitioners evaluate usefulness, effort, cost, and trust? | Four-dimension dictionary; sentence-level VADER; LLM stance coding |
+| RQ4 | How do the gap and evaluations change over time and after events? | Quarterly JSD; 90-day event windows |
+| RQ5 | How closely do LLM codes agree with the NLP methods? | Cohen's kappa; LLM themes vs. topics |
+
+**What is computed live and what is loaded.** Everything in this document runs from `data/processed/aicdc_corpus.csv` when rendered, with two exceptions. The topic models (BERTopic, `scripts/02_topics.py`) and the spaCy `en_core_web_md` embeddings need packages that are not installed in the current environment. For those steps, the document loads the saved model outputs from `outputs/` and shows the code that produced them. Every downstream statistic (JSD, bootstrap intervals, dictionary, sentiment, kappa, stance, events) is then recomputed here from those topic assignments. This document writes nothing to `outputs/`, so the tables behind the paper stay unchanged.
+
+# Setup
+
+```{python}
+#| label: setup
+import json, re, warnings
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import nltk
+import matplotlib.pyplot as plt
+from IPython.display import Markdown, display
+from scipy.spatial.distance import jensenshannon
+from scipy.stats import mannwhitneyu, chi2_contingency, spearmanr
+from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, CountVectorizer, TfidfVectorizer
+from sklearn.metrics import cohen_kappa_score
+from nltk.stem import WordNetLemmatizer
+from nltk.sentiment import SentimentIntensityAnalyzer
+from nltk.tokenize import sent_tokenize
+
+warnings.filterwarnings("ignore")
+for name in ["wordnet", "omw-1.4", "vader_lexicon", "punkt", "punkt_tab"]:
+    nltk.download(name, quiet=True)
+
+DATA, OUT, FIG = Path("data/processed"), Path("outputs"), Path("figures")
+rng = np.random.default_rng(724)
+DIMS = ["usefulness", "effort", "cost", "trust"]
+PLATFORMS = ["salesforce", "hubspot", "microsoft"]
+
+def show(df, digits=3, index=False):
+    """Print a data frame as a Markdown table in the PDF."""
+    display(Markdown(df.round(digits).to_markdown(index=index)))
+```
+
+# Data understanding (CRISP-DM 2)
+
+The AICDC was built by `aicdc_data_collection.qmd`. It has two sub-corpora from March 2023 to October 2026. The *vendor* corpus holds newsroom and blog articles, press releases, product pages, and keynote transcripts from Salesforce, HubSpot, and Microsoft. The *practitioner* corpus holds Reddit posts and comments (Arctic Shift archive), Salesforce Stack Exchange and Stack Overflow questions and answers, and Hacker News items. Usernames are stored only as one-way hashes.
+
+```{python}
+#| label: load
+df = pd.read_csv(DATA / "aicdc_corpus.csv", dtype=str)
+df["n_words"] = pd.to_numeric(df.n_words)
+print(f"{len(df):,} documents, {df.shape[1]} variables")
+print(df.columns.tolist())
+```
+
+```{python}
+#| label: tbl-corpus
+#| tbl-cap: "Documents, words, and contributors by sub-corpus and platform"
+overview = (df.groupby(["corpus", "platform"])
+              .agg(documents=("doc_id", "size"), words=("n_words", "sum"),
+                   median_words=("n_words", "median"), contributors=("author_hash", "nunique"))
+              .reset_index())
+show(overview)
+```
+
+```{python}
+#| label: tbl-sources
+#| tbl-cap: "Documents by source"
+show(df.groupby(["corpus", "source"]).size().rename("documents").reset_index())
+```
+
+Coverage is uneven. HubSpot has only five vendor documents and Microsoft has 114 practitioner documents, so HubSpot vendor results are reported with caution throughout.
+
+```{python}
+#| label: fig-monthly
+#| fig-cap: "Documents per month by sub-corpus"
+monthly = df.groupby(["month", "corpus"]).size().unstack(fill_value=0)
+ax = monthly.plot(figsize=(8, 3.2), color={"vendor": "#1f4e79", "practitioner": "#c55a11"})
+ax.set_xlabel(""); ax.set_ylabel("Documents"); ax.legend(frameon=False)
+ax.spines[["top", "right"]].set_visible(False)
+plt.tight_layout(); plt.show()
+```
+
+# Data preparation (CRISP-DM 3)
+
+## Cleaning and filtering
+
+URLs, code blocks, inline code, and Markdown markup are stripped. Three filters then remove texts that are not usable: non-English texts (fewer than 15% English stop words), Hacker News listing spam, and code-heavy posts (fewer than half of the tokens alphabetic).
+
+```{python}
+#| label: clean-filter
+def strip(t):
+    t = re.sub(r"https?://\S+|www\.\S+", " ", t)
+    t = re.sub(r"`{3}.*?`{3}", " ", t, flags=re.S)
+    t = re.sub(r"`[^`]*`", " ", t)
+    t = re.sub(r"[#*>_~|]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+df["clean"] = df.text.fillna("").map(strip)
+
+def is_english(t):
+    w = re.findall(r"[a-z']+", t.lower())
+    return len(w) < 5 or sum(x in ENGLISH_STOP_WORDS for x in w) / len(w) >= 0.15
+
+english = df.clean.map(is_english)
+spam = df.clean.str.count(r"\d+ points? by \S+") >= 3
+alpha = df.clean.map(lambda t: sum(w.isalpha() for w in t.split()) / max(1, len(t.split())))
+code_heavy = alpha < 0.5
+stats = {"documents in": len(df), "non-English removed": int((~english).sum()),
+         "spam removed": int((english & spam).sum()),
+         "code-heavy removed": int((english & ~spam & code_heavy).sum())}
+df = df[english & ~spam & ~code_heavy].copy()
+stats["documents kept"] = len(df)
+show(pd.DataFrame(stats.items(), columns=["step", "documents"]))
+```
+
+## Segmentation
+
+Vendor documents are much longer than practitioner posts (median about 1,000 versus 80 words). To give both sides comparable analysis units, vendor texts over 300 words are split into 200-word segments, and segments under 50 words are dropped.
+
+```{python}
+#| label: segment
+rows = []
+for _, r in df.iterrows():
+    words = r.clean.split()
+    if r.corpus == "vendor" and len(words) > 300:
+        for k in range(0, len(words), 200):
+            chunk = words[k:k + 200]
+            if len(chunk) >= 50:
+                rows.append({**r.to_dict(), "segment": k // 200, "clean": " ".join(chunk)})
+    else:
+        rows.append({**r.to_dict(), "segment": 0})
+seg = pd.DataFrame(rows)
+seg["unit_id"] = seg.doc_id + "_" + seg.segment.astype(str)
+seg["date"] = pd.to_datetime(seg.date, errors="coerce", utc=True).dt.tz_localize(None)
+show(seg.groupby("corpus").size().rename("analysis units").reset_index())
+```
+
+## Tokenization, stop words, and lemmatization
+
+Texts are lowercased and multi-word product names are joined into one token (for example `prompt_builder`, `copilot_studio`). Tokens are lemmatized with NLTK's WordNet lemmatizer. A few words are kept as they are because their lemma changes the meaning in this domain (*sales* would become *sale*). Standard English stop words, platform names, and conversational filler are removed.
+
+```{python}
+#| label: tokenize-lemmatize
+lem = WordNetLemmatizer()
+COMPOUNDS = {"prompt builder": "prompt_builder", "agent builder": "agent_builder", "copilot studio": "copilot_studio",
+             "data cloud": "data_cloud", "einstein copilot": "einstein_copilot", "trust layer": "trust_layer",
+             "dynamics 365": "dynamics_365", "copilot for sales": "copilot_for_sales", "sales cloud": "sales_cloud",
+             "service cloud": "service_cloud", "ai agents": "ai_agent", "ai agent": "ai_agent"}
+CUSTOM_STOP = {"just", "like", "use", "using", "used", "get", "got", "know", "think", "want", "need", "make", "really",
+               "thanks", "thank", "hi", "hello", "yes", "does", "did", "doing", "going", "way", "thing", "lot", "new",
+               "also", "one", "help", "dont", "doesnt", "didnt", "isnt", "cant", "wont", "youre", "thats", "theres",
+               "ive", "im", "salesforce", "hubspot", "microsoft", "com", "www", "https", "http", "amp", "nbsp", "etc",
+               "said", "say"}
+STOP = set(ENGLISH_STOP_WORDS) | CUSTOM_STOP
+KEEP = {"sales", "media", "analytics", "news", "business", "series", "always"}
+
+def lemmas(t):
+    t = t.lower()
+    for a, b in COMPOUNDS.items():
+        t = t.replace(a, b)
+    words = [w.replace("'", "") for w in re.findall(r"[a-z][a-z0-9_']*", t)]
+    return [w if w in KEEP else lem.lemmatize(w) for w in words if w]
+
+seg["lemmas_all"] = seg.clean.map(lemmas)
+seg["tokens"] = seg.lemmas_all.map(lambda ws: [w for w in ws if w not in STOP and len(w) > 2])
+seg["lemma_text"] = seg.lemmas_all.map(" ".join)
+prep = {"analysis units": len(seg),
+        "raw tokens": int(seg.clean.str.split().str.len().sum()),
+        "content tokens": int(seg.tokens.str.len().sum()),
+        "vocabulary": len({w for ts in seg.tokens for w in ts})}
+show(pd.DataFrame(prep.items(), columns=["measure", "value"]))
+```
+
+# Modeling and analysis (CRISP-DM 4)
+
+## RQ1: Themes in vendor and practitioner discourse
+
+### Word frequencies and bigrams (RQ1.1)
+
+Frequencies are reported per 1,000 content tokens so the two sub-corpora can be compared despite their different sizes.
+
+```{python}
+#| label: tbl-frequencies
+#| tbl-cap: "Most frequent words and bigrams per 1,000 tokens"
+freq_rows = []
+for c, g in seg.groupby("corpus"):
+    cnt = Counter(w for ts in g.tokens for w in ts); tot = sum(cnt.values())
+    bg = Counter(" ".join(b) for ts in g.tokens for b in zip(ts, ts[1:])); btot = sum(bg.values())
+    words = cnt.most_common(10); bigrams = bg.most_common(10)
+    for i in range(10):
+        freq_rows.append({"corpus": c, "rank": i + 1,
+                          "word": f"{words[i][0]} ({words[i][1] / tot * 1000:.1f})",
+                          "bigram": f"{bigrams[i][0]} ({bigrams[i][1] / btot * 1000:.1f})"})
+freq = pd.DataFrame(freq_rows)
+show(freq.pivot(index="rank", columns="corpus", values=["word", "bigram"])
+         .set_axis(["practitioner word", "vendor word", "practitioner bigram", "vendor bigram"], axis=1)
+         .reset_index())
+```
+
+### Distinguishing terms by tf-idf (RQ1.2)
+
+Tokens are pooled by sub-corpus and platform (HubSpot vendor is dropped because it has only five documents). The table lists the terms whose mean tf-idf differs most between vendor and practitioner documents.
+
+```{python}
+#| label: tbl-tfidf
+#| tbl-cap: "Terms that most distinguish vendor from practitioner discourse (tf-idf difference)"
+grp = (seg[seg.platform != "multi"].groupby(["corpus", "platform"]).tokens
+       .apply(lambda s: " ".join(" ".join(t) for t in s)).drop(index=("vendor", "hubspot")))
+cv5 = CountVectorizer(token_pattern=r"\S+", min_df=5).fit(seg.tokens.map(" ".join))
+tv = TfidfVectorizer(token_pattern=r"\S+", sublinear_tf=True, vocabulary=cv5.vocabulary_)
+X = tv.fit_transform(grp.values)
+tf = pd.DataFrame(X.toarray(), index=grp.index, columns=tv.get_feature_names_out())
+diff = tf.loc["vendor"].mean() - tf.loc["practitioner"].mean()
+show(pd.DataFrame({"vendor term": diff.nlargest(10).index, "vendor diff": diff.nlargest(10).values,
+                   "practitioner term": diff.nsmallest(10).index, "practitioner diff": -diff.nsmallest(10).values}), 4)
+```
+
+Vendor language is executive and market-facing, while practitioner language is technical and conversational.
+
+### Topic models (RQ1.3)
+
+BERTopic was fitted to all analysis units by `scripts/02_topics.py`. Document embeddings are tf-idf-weighted spaCy `en_core_web_md` word vectors with the common component removed, reduced with UMAP and clustered with k-means (`random_state=42`). The number of topics was chosen by mean NPMI coherence of each topic's top ten words. BERTopic is not installed in the current environment, so the saved topic assignments are loaded here. The fitting code is listed below for reference (not run).
+
+```{python}
+#| label: topic-code
+#| eval: false
+# scripts/02_topics.py (excerpt): fitted with a precomputed embedding matrix
+tm = BERTopic(embedding_model=None, umap_model=IdentityUMAP(), hdbscan_model=KMeans(n_clusters=k, random_state=42),
+              vectorizer_model=CountVectorizer(token_pattern=r"\S+", min_df=5),
+              ctfidf_model=ClassTfidfTransformer(reduce_frequent_words=True))
+topics, _ = tm.fit_transform(docs, embeddings=umap_embeddings)
+```
+
+```{python}
+#| label: tbl-k
+#| tbl-cap: "Choice of the number of topics by mean NPMI coherence (joint model)"
+ksel = json.load(open(OUT / "topic_k_selection.json"))
+show(pd.DataFrame([(int(k), v) for k, v in ksel.items() if k != "chosen"], columns=["k", "mean NPMI"]), 4)
+print("chosen k =", ksel["chosen"])
+```
+
+```{python}
+#| label: load-topics
+labels = {int(k): v for k, v in json.load(open(OUT / "topic_labels.json")).items()}
+ut = pd.read_csv(OUT / "unit_topics.csv")[["unit_id", "topic"]]
+seg = seg.merge(ut, on="unit_id", how="inner")
+K = int(seg.topic.max()) + 1
+print(f"{len(seg):,} analysis units matched to {K} topics")
+```
+
+```{python}
+#| label: tbl-topic-shares
+#| tbl-cap: "Topic shares by sub-corpus (joint BERTopic, k = 20)"
+P = pd.crosstab(seg.topic, seg.corpus, normalize="columns")
+P.insert(0, "label", P.index.map(labels))
+show(P.sort_values("practitioner", ascending=False).reset_index())
+top3 = P.practitioner.nlargest(3).sum()
+print(f"Three largest practitioner topics hold {top3:.0%} of practitioner units; "
+      f"the largest vendor topic holds {P.vendor.max():.1%} of vendor units.")
+```
+
+```{python}
+#| label: tbl-ptopics
+#| tbl-cap: "Practitioner-only topics (BERTopic, k = 6), saved model output"
+pinfo = pd.read_csv(OUT / "bertopic_info_practitioner.csv")
+plabels = {0: "Experience and opinion", 1: "Sales and marketing tools", 2: "Technical errors",
+           3: "Agent configuration", 4: "Cost and credits", 5: "Certification and learning"}
+pinfo.insert(1, "label", pinfo.Topic.map(plabels))
+pinfo["words"] = pinfo.words.str.split(", ").str[:6].str.join(", ")
+show(pinfo[["Topic", "label", "Count", "hubspot", "microsoft", "salesforce", "npmi", "words"]])
+```
+
+## RQ2: Size and sources of the discourse gap
+
+### Jensen-Shannon divergence (RQ2.1)
+
+Topic shares are compared with the Jensen-Shannon divergence using base-2 logarithms (0 means identical distributions, 1 means no overlap). Ninety-five percent intervals come from 1,000 bootstrap resamples of units. A split-half baseline (random halves of the vendor units) shows how much divergence sampling noise alone produces.
+
+```{python}
+#| label: tbl-jsd
+#| tbl-cap: "Vendor-practitioner discourse gap (JSD) by platform"
+EPS = 1e-6
+def dist(t): return (np.bincount(t, minlength=K) + EPS) / (len(t) + K * EPS)
+def jsd(a, b): return jensenshannon(dist(a), dist(b), base=2) ** 2
+def boot(a, b, n=1000):
+    return np.percentile([jsd(rng.choice(a, len(a)), rng.choice(b, len(b))) for _ in range(n)], [2.5, 97.5])
+
+rows = []
+for p in ["all"] + PLATFORMS:
+    s = seg if p == "all" else seg[seg.platform == p]
+    v = s[s.corpus == "vendor"].topic.values; q = s[s.corpus == "practitioner"].topic.values
+    lo, hi = boot(v, q)
+    base = np.mean([jsd(*np.array_split(rng.permutation(v), 2)) for _ in range(200)])
+    rows.append([p, len(v), len(q), jsd(v, q), lo, hi, base])
+gap = pd.DataFrame(rows, columns=["platform", "vendor units", "practitioner units", "JSD", "CI low", "CI high", "split-half baseline"])
+show(gap)
+```
+
+The HubSpot estimate cannot be interpreted, because its 54 vendor units give a split-half baseline higher than the estimate itself.
+
+```{python}
+#| label: tbl-contrib
+#| tbl-cap: "Topics that contribute most to the overall divergence"
+Pv, Pp = P.vendor, P.practitioner
+m = (Pv + Pp) / 2
+contrib = 0.5 * (Pv * np.log2((Pv + EPS) / (m + EPS)) + Pp * np.log2((Pp + EPS) / (m + EPS)))
+C = pd.DataFrame({"label": P.label, "vendor": Pv, "practitioner": Pp, "share of JSD": contrib / contrib.sum()})
+show(C.sort_values("share of JSD", ascending=False).head(10).reset_index())
+```
+
+![Topic shares for the ten topics that contribute most to the divergence (paper Figure 2)](figures/fig2_topic_shares.png){width=80%}
+
+### Semantic similarity of embeddings (RQ2.2)
+
+Each unit is represented by the tf-idf-weighted mean of its spaCy `en_core_web_md` word vectors. The table compares vendor and practitioner centroids and 4,000 randomly paired units. If the spaCy model is installed, this is recomputed; otherwise the saved results are loaded.
+
+```{python}
+#| label: tbl-embeddings
+#| tbl-cap: "Cosine similarity of vendor and practitioner embeddings"
+try:
+    import spacy
+    nlp = spacy.load("en_core_web_md", exclude=["parser", "ner", "tagger", "lemmatizer", "attribute_ruler", "senter", "tok2vec"])
+    s0 = seg.reset_index(drop=True)
+    tfv = TfidfVectorizer(token_pattern=r"\S+", min_df=2, sublinear_tf=True); Xw = tfv.fit_transform(s0.tokens.map(" ".join))
+    Vw = np.vstack([nlp.vocab[w].vector if nlp.vocab.has_vector(w) else np.zeros(300) for w in tfv.get_feature_names_out()])
+    E = np.asarray((Xw @ Vw) / np.maximum(Xw.sum(1), 1e-9)); E = E / np.maximum(np.linalg.norm(E, axis=1, keepdims=True), 1e-9)
+    def pair(a, b, n=4000): return float(np.mean(np.sum(E[rng.choice(a, n)] * E[rng.choice(b, n)], 1)))
+    srows = []
+    for p in ["all"] + PLATFORMS:
+        s = s0 if p == "all" else s0[s0.platform == p]
+        iv, ip = s.index[s.corpus == "vendor"], s.index[s.corpus == "practitioner"]
+        cv, cp = E[iv].mean(0), E[ip].mean(0)
+        srows.append([p, float(cv @ cp / np.linalg.norm(cv) / np.linalg.norm(cp)), pair(iv, ip), pair(iv, iv), pair(ip, ip)])
+    sim = pd.DataFrame(srows, columns=["platform", "centroid_cosine", "cross_pair_cosine", "within_vendor", "within_practitioner"])
+    source = "recomputed"
+except (ImportError, OSError):
+    sim = pd.read_csv(OUT / "embedding_similarity.csv")
+    source = "loaded from outputs/embedding_similarity.csv (en_core_web_md not installed)"
+show(sim)
+print("Embedding results:", source)
+```
+
+The centroids are almost parallel, and a random vendor-practitioner pair is about as similar as two practitioner units. The gap is one of emphasis rather than vocabulary: both sides use the same semantic space but spend their attention very differently.
+
+## RQ3: Practitioner evaluations
+
+### Dictionary prevalence (RQ3.1)
+
+The four-dimension dictionary (59 terms and phrases; `*` is a wildcard) is applied to the lemmatized text of each unit.
+
+```{python}
+#| label: dictionary
+DICT = {
+ "usefulness": ["useful", "helpful", "productivity", "productive", "efficient", "efficiency", "save time", "time saving", "automate*",
+                "automation", "value", "valuable", "benefit*", "roi", "faster", "outcome*", "game changer"],
+ "effort": ["setup", "set up", "configur*", "implement*", "complex*", "complicated", "difficult*", "learning curve", "integrat*",
+            "documentation", "deploy*", "customiz*", "troubleshoot*"],
+ "cost": ["price", "pricing", "priced", "cost*", "expensive", "cheap*", "licen*", "credit*", "per conversation", "budget*",
+          "subscription*", "fee", "pay for", "paid"],
+ "trust": ["trust*", "hallucinat*", "accurate", "accuracy", "wrong", "error*", "reliab*", "secur*", "privacy", "governance",
+           "compliance", "guardrail*", "risk*", "bias*", "transparen*"]}
+def pat(term):
+    w = [re.escape(x).replace(r"\*", r"\w*") for x in term.split()]
+    return r"\b" + r"\s+".join(w) + (r"\b" if not term.endswith("*") else "")
+PATS = {d: re.compile("|".join(pat(t) for t in ts)) for d, ts in DICT.items()}
+for d in DIMS:
+    seg["d_" + d] = seg.lemma_text.str.contains(PATS[d]).astype(int)
+print({d: len(t) for d, t in DICT.items()}, "total", sum(len(t) for t in DICT.values()))
+```
+
+```{python}
+#| label: tbl-prevalence
+#| tbl-cap: "Share of analysis units that mention each dimension"
+prev = seg[seg.platform != "multi"].groupby(["corpus", "platform"])[["d_" + d for d in DIMS]].mean()
+show(prev.rename(columns=lambda c: c[2:]).reset_index())
+```
+
+```{python}
+#| label: tbl-rates
+#| tbl-cap: "Dictionary matches per 1,000 words, by sub-corpus"
+def matches(texts, d): return sum(len(PATS[d].findall(t)) for t in texts)
+rate = pd.DataFrame({c: {d: 1000 * matches(g.lemma_text, d) / g.lemmas_all.str.len().sum() for d in DIMS}
+                     for c, g in seg.groupby("corpus")}).T
+show(rate.reset_index(names="corpus"), 2)
+```
+
+Effort is the dimension practitioners mention most. Practitioners mention cost more often than vendors, while vendors use far more trust language.
+
+### Sentiment by dimension (RQ3.2)
+
+Each sentence of four or more words that matches a dimension receives a VADER compound score. This gives sentiment *within* each dimension rather than for whole posts. A sentence is counted as negative when its compound score is at most -0.05.
+
+```{python}
+#| label: dimension-sentences
+sia = SentimentIntensityAnalyzer()
+seg["compound"] = seg.clean.map(lambda t: sia.polarity_scores(t)["compound"])
+def lemmatize(t): return " ".join(w if w in KEEP else lem.lemmatize(w) for w in re.findall(r"[a-z][a-z0-9_']*", t.lower()))
+srow = []
+for _, r in seg[seg.platform != "multi"].iterrows():
+    for snt in sent_tokenize(r.clean):
+        if len(snt.split()) < 4: continue
+        L = lemmatize(snt); hit = [d for d in DIMS if PATS[d].search(L)]
+        if hit:
+            c = sia.polarity_scores(snt)["compound"]
+            srow += [[r.unit_id, r.corpus, r.platform, d, c] for d in hit]
+S = pd.DataFrame(srow, columns=["unit_id", "corpus", "platform", "dimension", "compound"])
+print(S.groupby("corpus").unit_id.size().rename("dimension sentences").to_dict())
+```
+
+```{python}
+#| label: tbl-dim-sentiment
+#| tbl-cap: "Sentence-level sentiment by dimension, vendor vs. practitioner (Mann-Whitney test)"
+agg = dict(sentences="size", mean="mean", negative=lambda x: (x <= -0.05).mean())
+ds = S.groupby(["dimension", "corpus"]).compound.agg(**agg).unstack("corpus")
+ds.columns = [f"{b} {a}" for a, b in ds.columns]
+ds["p"] = [mannwhitneyu(S[(S.corpus == "vendor") & (S.dimension == d)].compound,
+                        S[(S.corpus == "practitioner") & (S.dimension == d)].compound).pvalue for d in ds.index]
+show(ds.reindex(DIMS).reset_index(), 4)
+```
+
+```{python}
+#| label: tbl-dim-sentiment-platform
+#| tbl-cap: "Practitioner sentence-level sentiment by platform and dimension"
+dsp = S[S.corpus == "practitioner"].groupby(["platform", "dimension"]).compound.agg(**agg)
+show(dsp.reset_index())
+```
+
+![Share of negative sentences by evaluation dimension (paper Figure 4)](figures/fig4_dimension_sentiment.png){width=80%}
+
+Trust is the most contested dimension: about half of practitioner trust sentences are negative, compared with about one in ten for vendors.
+
+### Adoption stance from LLM coding (RQ3.3)
+
+A stratified random sample of 300 practitioner units (120 Salesforce, 120 HubSpot, 60 Microsoft; `scripts/03a_llm_sample.py`) was coded by an LLM (Claude Opus 5.5, accessed 3 December 2026) with a fixed codebook. For each dimension, the code says whether the post substantively evaluates that aspect (1/0), and a stance code records the author's adoption stance. The prompt and outputs are logged in `llm_log/LLM_exploration_record.md`. The raw codes are read from `outputs/llm_codes_raw.txt`; they are not regenerated here.
+
+```{python}
+#| label: llm-codes
+smp = pd.read_csv(OUT / "llm_sample.csv")
+codes = pd.read_csv(OUT / "llm_codes_raw.txt", sep=" ", header=None, names=["i", "dims", "stance"], dtype=str)
+smp["llm_stance"] = codes.stance.map({"E": "embracing", "X": "experimenting", "R": "resisting",
+                                      "A": "abandoning", "N": "no stance"}).values
+for k, d in enumerate(DIMS):
+    smp["llm_" + d] = codes.dims.str[k].astype(int).values
+smp = smp.merge(seg[["unit_id"] + ["d_" + d for d in DIMS]], on="unit_id", how="left")
+print(smp.platform.value_counts().to_dict())
+```
+
+```{python}
+#| label: tbl-stance
+#| tbl-cap: "Adoption stance by platform (share of LLM-coded posts)"
+stance = pd.crosstab(smp.platform, smp.llm_stance, normalize="index")
+stance.loc["all"] = smp.llm_stance.value_counts(normalize=True)
+show(stance.reset_index())
+ev = smp[smp.llm_stance != "no stance"]
+chi = chi2_contingency(pd.crosstab(ev.platform, ev.llm_stance.replace({"abandoning": "resisting"})))
+print(f"Stance by platform (excluding no stance, abandoning merged with resisting): chi2({chi[2]}) = {chi[0]:.1f}, p = {chi[1]:.2g}")
+```
+
+```{python}
+#| label: tbl-stance-dims
+#| tbl-cap: "Share of posts with each stance that discuss each dimension"
+show(pd.DataFrame({d: ev.groupby("llm_stance")["llm_" + d].mean() for d in DIMS}).reset_index())
+```
+
+![Adoption stance by platform, LLM-coded sample, n = 300 (paper Figure 5)](figures/fig5_stance.png){width=80%}
+
+## RQ4: Change over time and after events
+
+### Quarterly divergence (RQ4.1)
+
+The JSD is computed for each quarter with at least 30 units on each side.
+
+```{python}
+#| label: tbl-quarterly
+#| tbl-cap: "Discourse gap (JSD) by quarter"
+seg["q"] = seg.date.dt.to_period("Q")
+qrows = []
+for q, g in seg[seg.date.notna()].groupby("q"):
+    v = g[g.corpus == "vendor"].topic.values; p_ = g[g.corpus == "practitioner"].topic.values
+    if len(v) >= 30 and len(p_) >= 30:
+        qrows.append([str(q), len(v), len(p_), jsd(v, p_)])
+qj = pd.DataFrame(qrows, columns=["quarter", "vendor units", "practitioner units", "JSD"])
+show(qj)
+```
+
+![Discourse gap by platform with 95% bootstrap intervals and by quarter (paper Figure 3)](figures/fig3_gap.png){width=80%}
+
+### Event windows (RQ4.2)
+
+For each of six launch, pricing, and governance events, practitioner units on the affected platforms are compared in the 90 days before and after the event.
+
+```{python}
+#| label: tbl-events
+#| tbl-cap: "Practitioner discourse 90 days before and after events"
+pr = seg[(seg.corpus == "practitioner") & seg.date.notna()]
+EVENTS = [("Agentforce & Breeze launch", "2024-09-12", ["salesforce", "hubspot"]),
+          ("Agentforce 2.0", "2024-12-17", ["salesforce"]),
+          ("HubSpot credits for Customer Agent", "2025-05-08", ["hubspot"]),
+          ("Agentforce Flex Credits", "2025-05-15", ["salesforce"]),
+          ("Agentforce 3", "2025-06-23", ["salesforce"]),
+          ("HubSpot credits extended to agents", "2025-09-03", ["hubspot"])]
+erow = []
+for name, d, plats in EVENTS:
+    d = pd.Timestamp(d); s = pr[pr.platform.isin(plats)]
+    b = s[(s.date >= d - pd.Timedelta(days=90)) & (s.date < d)]
+    a = s[(s.date >= d) & (s.date < d + pd.Timedelta(days=90))]
+    p = mannwhitneyu(b.compound, a.compound).pvalue if len(b) > 4 and len(a) > 4 else np.nan
+    erow.append([name, "+".join(plats), f"{len(b)} / {len(a)}", f"{b.compound.mean():.2f} -> {a.compound.mean():.2f}", round(p, 3),
+                 f"{b.d_cost.mean():.0%} -> {a.d_cost.mean():.0%}", f"{b.d_trust.mean():.0%} -> {a.d_trust.mean():.0%}"])
+show(pd.DataFrame(erow, columns=["event", "platforms", "units before / after", "mean sentiment", "p", "cost mentions", "trust mentions"]))
+```
+
+```{python}
+#| label: pre-post
+pre, post = pr[pr.date < "2024-09-12"], pr[pr.date >= "2024-09-12"]
+print(f"Negative practitioner units: {(pre.compound <= -0.05).mean():.0%} before the September 2024 launches, "
+      f"{(post.compound <= -0.05).mean():.0%} after; mean sentiment {pre.compound.mean():.3f} vs {post.compound.mean():.3f} "
+      f"(Mann-Whitney p = {mannwhitneyu(pre.compound, post.compound).pvalue:.2f})")
+for p_ in PLATFORMS:
+    g = pr[pr.platform == p_]; rho, pv = spearmanr(g.date.map(pd.Timestamp.toordinal), g.compound)
+    print(f"Sentiment trend, {p_}: Spearman rho = {rho:.3f}, p = {pv:.2f}, n = {len(g)}")
+```
+
+The event effects point in a consistent direction (sentiment falls after Salesforce events and cost talk rises after pricing changes) but are small and not statistically significant.
+
+# Evaluation (CRISP-DM 5)
+
+## RQ5: Agreement between LLM coding and NLP methods
+
+### LLM vs. dictionary codes (RQ5.1)
+
+Agreement between the LLM codes and the dictionary codes on the same 300 posts is measured with Cohen's kappa. Precision and recall treat the LLM code as the reference.
+
+```{python}
+#| label: tbl-kappa
+#| tbl-cap: "Agreement between LLM and dictionary codes (n = 300)"
+ag = []
+for d in DIMS:
+    a, b = smp["llm_" + d], smp["d_" + d]
+    both = ((a == 1) & (b == 1)).sum()
+    ag.append([d, int(a.sum()), int(b.sum()), (a == b).mean(), cohen_kappa_score(a, b), both / max(b.sum(), 1), both / max(a.sum(), 1)])
+agree = pd.DataFrame(ag, columns=["dimension", "LLM coded", "dictionary coded", "agreement", "kappa", "dict precision", "dict recall"])
+show(agree)
+```
+
+Using Landis and Koch's bands, agreement is moderate for cost, fair for trust and usefulness, and slight for effort. Cost has a small, explicit vocabulary, while usefulness and effort are often implied rather than named.
+
+### LLM codes vs. practitioner topics (RQ5.2)
+
+```{python}
+#| label: tbl-llm-topics
+#| tbl-cap: "Share of LLM-coded dimensions within each practitioner topic"
+pt = pd.read_csv(OUT / "unit_topics_practitioner.csv")[["unit_id", "topic"]].rename(columns={"topic": "ptopic"})
+smp2 = smp.merge(pt, on="unit_id", how="left")
+lt = pd.DataFrame({d: smp2.groupby("ptopic")["llm_" + d].mean() for d in DIMS})
+lt["n"] = smp2.groupby("ptopic").size()
+lt.insert(0, "topic", lt.index.map(plabels))
+show(lt.reset_index(drop=True))
+```
+
+LLM cost codes cluster in the cost and credits topic, and effort codes cluster in the technical-errors topic, so the two methods agree on *what* is discussed. The LLM also induced evaluative themes that have no topic counterpart (skepticism about value, output accuracy and human review, data quality as a prerequisite, product naming confusion). These are listed in Table 5 of the paper and in `llm_log/LLM_exploration_record.md`.
+
+## Check against the paper's saved results
+
+The table below compares the main statistics recomputed in this document with the values stored in `outputs/`, which are the values reported in the paper.
+
+```{python}
+#| label: tbl-check
+#| tbl-cap: "Recomputed statistics vs. saved paper results"
+saved_gap = pd.read_csv(OUT / "jsd_platform.csv").set_index("platform")
+saved_agree = pd.read_csv(OUT / "llm_dictionary_agreement.csv").set_index("dimension")
+saved_ds = pd.read_csv(OUT / "dimension_sentiment_corpus.csv").set_index(["corpus", "dimension"])
+check = [["documents kept", 1636, stats["documents kept"]],
+         ["analysis units", 4478, prep["analysis units"]],
+         ["content tokens", 403596, prep["content tokens"]],
+         ["vocabulary", 15436, prep["vocabulary"]]]
+check += [[f"JSD, {p}", saved_gap.loc[p, "jsd"], gap.set_index("platform").loc[p, "JSD"]] for p in ["all"] + PLATFORMS]
+check += [[f"kappa, {d}", saved_agree.loc[d, "kappa"], agree.set_index("dimension").loc[d, "kappa"]] for d in DIMS]
+check += [[f"negative trust sentences, {c}", saved_ds.loc[(c, "trust"), "neg"], (S[(S.corpus == c) & (S.dimension == "trust")].compound <= -0.05).mean()]
+          for c in ["vendor", "practitioner"]]
+chk = pd.DataFrame(check, columns=["statistic", "paper", "this document"])
+chk["match"] = np.isclose(chk.paper.astype(float), chk["this document"].astype(float), atol=0.0015)
+show(chk)
+```
+
+# Reproducibility
+
+```{python}
+#| label: session-info
+import sys, sklearn, scipy, matplotlib
+print("Python", sys.version.split()[0])
+for mod in [pd, np, nltk, sklearn, scipy, matplotlib]:
+    print(f"{mod.__name__} {mod.__version__}")
+```
+
+Render this document from the project folder with:
+
+```
+quarto render aicdc_prep_analysis.qmd
+```
+
+The topic models can be refitted with `python scripts/02_topics.py` and `python scripts/02_topics.py practitioner` in an environment with BERTopic and `en_core_web_md` installed (see `requirements.txt`).
